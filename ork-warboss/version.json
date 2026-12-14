@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "file": "OrkWarboss.html",
-  "sha256": "497e7272978ce99ca08045978711534baac10172c7888bf41fda5abcb3d693b1",
-  "notes": "Gaz Dakka + Burna, Stikkbomb, Big Shoota; boss fights; upgrade shop; WAAAGH! meter call-ins (Gretchin, Nobz, Deff Dread); loot crates"
+  "sha256": "dd7a88a4f36c280d0ccfbcae9988e2429a55b8f0f90f7048a3141738bad985a6",
+  "notes": "Boyz arrive automatically"
 }
