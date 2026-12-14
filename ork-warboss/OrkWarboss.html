@@ -1,0 +1,1875 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no"><title>Ork Warboss: WAAAGH!</title>
+<style>html,body{margin:0;height:100%;background:#1b1209;overflow:hidden;user-select:none}body{display:flex;align-items:center;justify-content:center}canvas{width:min(100vw,160vh);height:min(62.5vw,100vh);display:block;outline:none;touch-action:none;background:#000}</style></head>
+<body><canvas id="game" tabindex="0"></canvas><script>
+function OrkWarboss(canvas, opts) {
+  opts = opts || {};
+  var W = 960, H = 600, WW = 2400, WH = 1600;
+  canvas.width = W; canvas.height = H;
+  var ctx = canvas.getContext('2d');
+  var keyTarget = opts.keyTarget || canvas;
+  var TAU = Math.PI * 2;
+  var SAVE_KEY = 'orkWarbossProgress';
+
+  function rnd(a, b) { return a + Math.random() * (b - a); }
+  function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+  function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+  function angDiff(a, b) { var d = a - b; while (d > Math.PI) d -= TAU; while (d < -Math.PI) d += TAU; return d; }
+  function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+  function mkRng(seed) { var s = seed % 2147483647; if (s <= 0) s += 2147483646; return function () { s = (s * 16807) % 2147483647; return (s - 1) / 2147483646; }; }
+  function circ(x, y, r, fill, stroke, lw, c) {
+    c = c || ctx; c.beginPath(); c.arc(x, y, Math.max(0.1, r), 0, TAU);
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = lw || 2; c.stroke(); }
+  }
+  function ell(x, y, rx, ry, fill, stroke, lw, c) {
+    c = c || ctx; c.beginPath(); c.ellipse(x, y, Math.max(0.1, rx), Math.max(0.1, ry), 0, 0, TAU);
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = lw || 2; c.stroke(); }
+  }
+  function rr(x, y, w, h, r, fill, stroke, lw, c) {
+    c = c || ctx; r = Math.max(0, Math.min(r, w / 2, h / 2));
+    c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r);
+    c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath();
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = lw || 2; c.stroke(); }
+  }
+  function poly(pts, fill, stroke, lw, c) {
+    c = c || ctx; c.beginPath(); c.moveTo(pts[0][0], pts[0][1]);
+    for (var i = 1; i < pts.length; i++) c.lineTo(pts[i][0], pts[i][1]);
+    c.closePath();
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = lw || 2; c.stroke(); }
+  }
+  function line(x1, y1, x2, y2, col, lw, c) {
+    c = c || ctx; c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2, y2); c.strokeStyle = col; c.lineWidth = lw; c.lineCap = 'round'; c.stroke();
+  }
+  function gear(x, y, r, rot, col) {
+    ctx.save(); ctx.translate(x, y); ctx.rotate(rot); ctx.beginPath();
+    for (var i = 0; i < 16; i++) { var a = i * TAU / 16, rad = i % 2 ? r : r * 0.72; ctx.lineTo(Math.cos(a) * rad, Math.sin(a) * rad); }
+    ctx.closePath(); ctx.fillStyle = col; ctx.fill(); circ(0, 0, r * 0.3, '#3a3a3a'); ctx.restore();
+  }
+  function text(str, x, y, size, fill, align, stroke) {
+    ctx.font = 'bold ' + size + 'px "Trebuchet MS", Verdana, Arial, sans-serif';
+    ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+    if (stroke) { ctx.lineWidth = Math.max(3, size / 6); ctx.strokeStyle = stroke; ctx.lineJoin = 'round'; ctx.strokeText(str, x, y); }
+    ctx.fillStyle = fill; ctx.fillText(str, x, y);
+  }
+
+  // ---------- audio ----------
+  var ac = null, muted = false;
+  function initAudio() {
+    if (!ac) { try { var C = window.AudioContext || window.webkitAudioContext; if (C) ac = new C(); } catch (e) { ac = null; } }
+    if (ac && ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
+  }
+  var sndCount = 0;
+  function tone(f, d, type, v, slide, delay) {
+    if (muted || !ac || sndCount > 14) return;
+    try {
+      sndCount++;
+      var t0 = ac.currentTime + (delay || 0);
+      var o = ac.createOscillator(), g = ac.createGain();
+      o.type = type || 'square'; o.frequency.setValueAtTime(f, t0);
+      if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, f + slide), t0 + d);
+      g.gain.setValueAtTime(v || 0.05, t0); g.gain.exponentialRampToValueAtTime(0.0008, t0 + d);
+      o.connect(g); g.connect(ac.destination); o.start(t0); o.stop(t0 + d + 0.02);
+    } catch (e) {}
+  }
+  var sfx = {
+    klaw: function () { tone(160, 0.15, 'sawtooth', 0.06, -80); },
+    shoot: function () { tone(300 + Math.random() * 80, 0.06, 'square', 0.025, -150); },
+    bolt: function () { tone(520, 0.05, 'square', 0.018, -200); },
+    heavy: function () { tone(120, 0.35, 'sawtooth', 0.07, -60); },
+    hit: function () { tone(220, 0.08, 'square', 0.04, -120); },
+    poof: function () { tone(260, 0.2, 'triangle', 0.05, -200); tone(700, 0.08, 'square', 0.02, 0, 0.05); },
+    teef: function () { tone(1100, 0.06, 'square', 0.03); tone(1500, 0.08, 'square', 0.03, 0, 0.05); },
+    hurt: function () { tone(140, 0.25, 'sawtooth', 0.07, -60); },
+    dash: function () { tone(200, 0.18, 'triangle', 0.06, 300); },
+    waaagh: function () { tone(110, 0.6, 'sawtooth', 0.08, 60); tone(165, 0.6, 'square', 0.05, 40, 0.05); tone(220, 0.7, 'sawtooth', 0.05, 80, 0.1); },
+    call: function () { tone(330, 0.1, 'square', 0.05); tone(440, 0.12, 'square', 0.05, 0, 0.08); },
+    cap: function () { tone(392, 0.12, 'square', 0.05); tone(523, 0.12, 'square', 0.05, 0, 0.12); tone(659, 0.25, 'square', 0.05, 0, 0.24); },
+    lost: function () { tone(330, 0.2, 'triangle', 0.05); tone(262, 0.3, 'triangle', 0.05, 0, 0.18); },
+    boom: function () { tone(70, 0.5, 'sawtooth', 0.09, -30); },
+    click: function () { tone(660, 0.06, 'square', 0.04); },
+    win: function () { tone(392, 0.15, 'square', 0.05); tone(523, 0.15, 'square', 0.05, 0, 0.15); tone(659, 0.15, 'square', 0.05, 0, 0.3); tone(784, 0.4, 'square', 0.05, 0, 0.45); },
+    over: function () { tone(330, 0.3, 'triangle', 0.06); tone(262, 0.3, 'triangle', 0.06, 0, 0.3); tone(196, 0.6, 'triangle', 0.06, 0, 0.6); },
+    heal: function () { tone(523, 0.1, 'triangle', 0.06); tone(784, 0.16, 'triangle', 0.06, 0, 0.1); }
+  };
+
+  // ---------- difficulty & missions ----------
+  var DIFFS = {
+    easy:   { name: 'Easy',   bossHp: 44, dmg: 0.6, mhp: 0.8, spawn: 1.45, cap: 18, teef: 50, mcap: 16, squad: 0, income: 2.0, fort: 40, ccd: 55, gt: 24 },
+    normal: { name: 'Normal', bossHp: 32, dmg: 1.0, mhp: 1.0, spawn: 1.1, cap: 14, teef: 30, mcap: 18, squad: 1, income: 2.6, fort: 30, ccd: 30, gt: 30 },
+    hard:   { name: 'Hard',   bossHp: 26, dmg: 1.3, mhp: 1.2, spawn: 0.8, cap: 12, teef: 20, mcap: 28, squad: 1, income: 3.2, fort: 26, ccd: 28, gt: 36 }
+  };
+  var diffKey = 'normal', DF = DIFFS.normal;
+  var MISSIONS = [
+    { name: 'Grab Da Beacons', hold: 30, goal: 'Capture both beacons, then hold them!', zones: [[1000, 520], [1450, 1150]], camp: [220, 800], base: null, boss: null, river: null, spawnEvery: 26, types: ['tac'], garrison: [['tac', 'tac'], ['tac', 'tac', 'tac']], seed: 11 },
+    { name: 'Cross Da River', hold: 35, goal: 'Capture all 3 beacons, then hold them!', zones: [[850, 400], [1500, 1200], [1900, 520]], camp: [220, 1000], base: null, boss: null, river: { x: 1200, bridges: [420, 1180] }, spawnEvery: 24, types: ['tac', 'tac', 'scout', 'assault'], garrison: [['tac', 'scout'], ['tac', 'tac', 'assault'], ['tac', 'tac', 'scout']], seed: 23 },
+    { name: 'Smash Da Bunker', hold: 40, goal: 'Capture 3 beacons and smash da bunker!', zones: [[700, 1150], [1250, 450], [1700, 1150]], camp: [220, 700], base: [2160, 800], boss: null, river: null, spawnEvery: 23, types: ['tac', 'tac', 'scout', 'assault', 'dev'], garrison: [['tac', 'tac'], ['tac', 'dev', 'scout'], ['tac', 'assault', 'tac']], seed: 37 },
+    { name: 'Da Big Stompy Fight', hold: 45, goal: 'Beat da Dreadnought and smash da bunker!', zones: [[800, 420], [850, 1200], [1550, 800]], camp: [200, 800], base: [2180, 800], boss: [1850, 800], river: { x: 1250, bridges: [300, 800, 1300] }, spawnEvery: 26, types: ['tac', 'scout', 'assault', 'dev', 'tac'], garrison: [['tac', 'scout'], ['tac', 'tac', 'assault'], ['dev', 'tac', 'tac']], seed: 53 }
+  ];
+
+  // ---------- map ----------
+  var walls = [], water = [], bridges = [], craters = [], rocks = [];
+  var world = document.createElement('canvas'); world.width = WW; world.height = WH;
+  var mini = document.createElement('canvas'); mini.width = 160; mini.height = 107;
+  function circRectDist(cx, cy, R) { var nx = clamp(cx, R.x, R.x + R.w), ny = clamp(cy, R.y, R.y + R.h); return Math.hypot(cx - nx, cy - ny); }
+  function segHitsRect(x1, y1, x2, y2, R) {
+    var t0 = 0, t1 = 1, dx = x2 - x1, dy = y2 - y1;
+    var p = [-dx, dx, -dy, dy], q = [x1 - R.x, R.x + R.w - x1, y1 - R.y, R.y + R.h - y1];
+    for (var i = 0; i < 4; i++) {
+      if (p[i] === 0) { if (q[i] < 0) return false; }
+      else { var t = q[i] / p[i]; if (p[i] < 0) { if (t > t1) return false; if (t > t0) t0 = t; } else { if (t < t0) return false; if (t < t1) t1 = t; } }
+    }
+    return true;
+  }
+  function hasLOS(x1, y1, x2, y2) { for (var i = 0; i < walls.length; i++) if (!walls[i].fort && segHitsRect(x1, y1, x2, y2, walls[i])) return false; return true; }
+  function inWall(x, y) { for (var i = 0; i < walls.length; i++) { var R = walls[i]; if (!R.fort && x >= R.x && x <= R.x + R.w && y >= R.y && y <= R.y + R.h) return true; } return false; }
+  function blockedAt(x, y, r, flying) {
+    for (var i = 0; i < walls.length; i++) if (circRectDist(x, y, walls[i]) < r) return true;
+    if (!flying) for (var j = 0; j < water.length; j++) if (circRectDist(x, y, water[j]) < r * 0.6) return true;
+    return false;
+  }
+  function resolve(u, flying) {
+    var rs = walls; if (!flying) rs = walls.concat(water);
+    for (var k = 0; k < 2; k++) for (var i = 0; i < rs.length; i++) {
+      var R = rs[i], rad = (R.water ? u.r * 0.6 : u.r);
+      var nx = clamp(u.x, R.x, R.x + R.w), ny = clamp(u.y, R.y, R.y + R.h), dx = u.x - nx, dy = u.y - ny, d = Math.hypot(dx, dy);
+      if (d < rad) {
+        if (d > 0.001) { u.x = nx + dx / d * rad; u.y = ny + dy / d * rad; }
+        else { var l = u.x - R.x, rgt = R.x + R.w - u.x, t = u.y - R.y, b = R.y + R.h - u.y, m = Math.min(l, rgt, t, b);
+          if (m === l) u.x = R.x - rad; else if (m === rgt) u.x = R.x + R.w + rad; else if (m === t) u.y = R.y - rad; else u.y = R.y + R.h + rad; }
+      }
+    }
+    u.x = clamp(u.x, u.r, WW - u.r); u.y = clamp(u.y, u.r, WH - u.r);
+  }
+
+  function buildMap(mi) {
+    var M = MISSIONS[mi], R = mkRng(M.seed * 977 + 13);
+    walls = []; water = []; bridges = []; craters = []; rocks = [];
+    var keep = [];
+    M.zones.forEach(function (z) { keep.push([z[0], z[1], 170]); });
+    keep.push([M.camp[0], M.camp[1], 240]);
+    if (M.base) keep.push([M.base[0], M.base[1], 220]);
+    if (M.boss) keep.push([M.boss[0], M.boss[1], 150]);
+    if (M.river) {
+      var rx = M.river.x - 45, ys = M.river.bridges.slice().sort(function (a, b) { return a - b; }), y0 = 0;
+      for (var i = 0; i < ys.length; i++) { water.push({ x: rx, y: y0, w: 90, h: ys[i] - 55 - y0, water: true }); bridges.push({ x: rx - 10, y: ys[i] - 55, w: 110, h: 110 }); y0 = ys[i] + 55; }
+      water.push({ x: rx, y: y0, w: 90, h: WH - y0, water: true });
+    }
+    function okRect(Rc) {
+      if (Rc.x < 40 || Rc.y < 40 || Rc.x + Rc.w > WW - 40 || Rc.y + Rc.h > WH - 40) return false;
+      for (var k = 0; k < keep.length; k++) if (circRectDist(keep[k][0], keep[k][1], Rc) < keep[k][2]) return false;
+      for (var j = 0; j < water.length; j++) if (circRectDist(Rc.x + Rc.w / 2, Rc.y + Rc.h / 2, { x: water[j].x - 60, y: water[j].y - 60, w: water[j].w + 120, h: water[j].h + 120 }) < 1) return false;
+      for (var w = 0; w < walls.length; w++) { var o = walls[w]; if (Rc.x < o.x + o.w + 50 && Rc.x + Rc.w + 50 > o.x && Rc.y < o.y + o.h + 50 && Rc.y + Rc.h + 50 > o.y) return false; }
+      return true;
+    }
+    var tries = 0, clusters = 0;
+    while (clusters < 16 && tries < 400) {
+      tries++;
+      var cx = 120 + R() * (WW - 240), cy = 120 + R() * (WH - 240), shape = Math.floor(R() * 4), a = [];
+      var L1 = 110 + R() * 130, L2 = 70 + R() * 90, T = 26;
+      if (shape === 0) a = [{ x: cx, y: cy, w: L1, h: T }];
+      else if (shape === 1) a = [{ x: cx, y: cy, w: T, h: L1 }];
+      else if (shape === 2) a = [{ x: cx, y: cy, w: L1, h: T }, { x: cx, y: cy + T, w: T, h: L2 }];
+      else a = [{ x: cx, y: cy, w: L1, h: T }, { x: cx + L1 * 0.55, y: cy + 90, w: L1 * 0.6, h: T }];
+      var ok = true; for (var q = 0; q < a.length; q++) if (!okRect(a[q])) ok = false;
+      if (ok) { a.forEach(function (x) { walls.push(x); }); clusters++; }
+    }
+    for (var c = 0; c < 26; c++) craters.push({ x: R() * WW, y: R() * WH, r: 24 + R() * 46 });
+    for (var k2 = 0; k2 < 60; k2++) rocks.push({ x: R() * WW, y: R() * WH, r: 5 + R() * 12 });
+    drawWorldBg(R);
+  }
+  function drawWorldBg(R) {
+    var c = world.getContext('2d');
+    c.fillStyle = '#c69a66'; c.fillRect(0, 0, WW, WH);
+    for (var i = 0; i < 70; i++) { c.fillStyle = R() < 0.5 ? 'rgba(150,100,60,0.18)' : 'rgba(230,200,150,0.18)'; c.beginPath(); c.ellipse(R() * WW, R() * WH, 60 + R() * 200, 40 + R() * 120, R() * 3, 0, TAU); c.fill(); }
+    for (var s = 0; s < 4000; s++) { c.fillStyle = R() < 0.5 ? 'rgba(120,80,45,0.35)' : 'rgba(245,220,180,0.4)'; var z = 1 + R() * 3; c.fillRect(R() * WW, R() * WH, z, z); }
+    craters.forEach(function (k) {
+      ell(k.x, k.y, k.r, k.r * 0.7, 'rgba(110,70,40,0.45)', null, 0, c);
+      ell(k.x, k.y + k.r * 0.12, k.r * 0.75, k.r * 0.5, 'rgba(80,50,30,0.35)', null, 0, c);
+      c.beginPath(); c.ellipse(k.x, k.y, k.r + 3, k.r * 0.7 + 3, 0, Math.PI * 1.05, Math.PI * 1.95); c.strokeStyle = 'rgba(240,210,170,0.6)'; c.lineWidth = 4; c.stroke();
+    });
+    rocks.forEach(function (k) { ell(k.x, k.y + 3, k.r, k.r * 0.5, 'rgba(60,40,20,0.25)', null, 0, c); ell(k.x, k.y, k.r, k.r * 0.75, '#8f8578', '#5d554c', 1.5, c); ell(k.x - k.r * 0.3, k.y - k.r * 0.25, k.r * 0.35, k.r * 0.2, 'rgba(255,255,255,0.35)', null, 0, c); });
+    water.forEach(function (w) {
+      c.fillStyle = '#3f86c9'; c.fillRect(w.x, w.y, w.w, w.h);
+      c.fillStyle = 'rgba(255,255,255,0.18)'; c.fillRect(w.x, w.y, 8, w.h); c.fillRect(w.x + w.w - 8, w.y, 8, w.h);
+      c.strokeStyle = 'rgba(255,255,255,0.35)'; c.lineWidth = 2;
+      for (var y = w.y + 20; y < w.y + w.h - 10; y += 36) { c.beginPath(); c.moveTo(w.x + 20, y); c.quadraticCurveTo(w.x + 45, y - 8, w.x + 70, y); c.stroke(); }
+      c.fillStyle = 'rgba(120,90,50,0.5)'; c.fillRect(w.x - 6, w.y, 6, w.h); c.fillRect(w.x + w.w, w.y, 6, w.h);
+    });
+    bridges.forEach(function (b) {
+      c.fillStyle = '#3f86c9'; c.fillRect(b.x + 10, b.y, b.w - 20, b.h);
+      rr(b.x, b.y + 8, b.w, b.h - 16, 6, '#8a5a30', '#4a2a10', 3, c);
+      c.strokeStyle = 'rgba(60,30,10,0.6)'; c.lineWidth = 2;
+      for (var x = b.x + 12; x < b.x + b.w; x += 14) { c.beginPath(); c.moveTo(x, b.y + 10); c.lineTo(x, b.y + b.h - 10); c.stroke(); }
+      line(b.x + 4, b.y + 12, b.x + b.w - 4, b.y + 12, '#5a3a18', 4, c); line(b.x + 4, b.y + b.h - 12, b.x + b.w - 4, b.y + b.h - 12, '#5a3a18', 4, c);
+    });
+    walls.forEach(function (w) {
+      rr(w.x + 4, w.y + 8, w.w, w.h, 4, 'rgba(50,30,15,0.35)', null, 0, c);
+      rr(w.x, w.y, w.w, w.h, 4, '#9a958c', '#55504a', 2.5, c);
+      c.strokeStyle = 'rgba(70,65,60,0.55)'; c.lineWidth = 1.5;
+      if (w.w > w.h) { for (var x = w.x + 22; x < w.x + w.w; x += 22) { c.beginPath(); c.moveTo(x, w.y + 2); c.lineTo(x, w.y + w.h - 2); c.stroke(); } c.beginPath(); c.moveTo(w.x + 2, w.y + w.h / 2); c.lineTo(w.x + w.w - 2, w.y + w.h / 2); c.stroke(); }
+      else { for (var y = w.y + 22; y < w.y + w.h; y += 22) { c.beginPath(); c.moveTo(w.x + 2, y); c.lineTo(w.x + w.w - 2, y); c.stroke(); } c.beginPath(); c.moveTo(w.x + w.w / 2, w.y + 2); c.lineTo(w.x + w.w / 2, w.y + w.h - 2); c.stroke(); }
+      c.fillStyle = 'rgba(255,255,255,0.3)'; c.fillRect(w.x + 2, w.y + 2, w.w - 4, 4);
+    });
+    var m = mini.getContext('2d'); m.clearRect(0, 0, 160, 107); m.drawImage(world, 0, 0, WW, WH, 0, 0, 160, 107);
+    m.fillStyle = 'rgba(40,30,20,0.25)'; m.fillRect(0, 0, 160, 107);
+    m.fillStyle = '#4a4540'; walls.forEach(function (w) { m.fillRect(w.x / 15, w.y / 15, Math.max(2, w.w / 15), Math.max(2, w.h / 15)); });
+  }
+
+  // ---------- units ----------
+  var ORK_T = {
+    slugga: { hp: 5, sp: 120, r: 12, melee: 1.6, mcd: 0.6, cost: 10, name: 'Slugga Boy', capW: 1 },
+    shoota: { hp: 4, sp: 110, r: 12, melee: 0.8, mcd: 0.8, range: 220, sdmg: 0.7, scd: 0.55, cost: 15, name: 'Shoota Boy', capW: 1 },
+    grot:   { hp: 2, sp: 168, r: 9, melee: 0.7, mcd: 0.45, cost: 5, name: 'Grot', capW: 1 },
+    kan:    { hp: 22, sp: 74, r: 20, melee: 3, mcd: 0.9, range: 180, sdmg: 1, scd: 0.8, cost: 45, name: 'Killa Kan', capW: 2 }
+  };
+  var CALL_ORDER = ['slugga', 'shoota', 'grot', 'kan'];
+  var MAR_T = {
+    tac:     { hp: 7, sp: 70, r: 14, range: 260, teef: 4, name: 'Tactical Marine' },
+    scout:   { hp: 4, sp: 125, r: 12, range: 320, teef: 3, name: 'Scout' },
+    assault: { hp: 7, sp: 85, r: 14, range: 0, teef: 4, name: 'Assault Marine' },
+    dev:     { hp: 9, sp: 55, r: 15, range: 380, teef: 5, name: 'Devastator' },
+    dread:   { hp: 140, sp: 45, r: 34, range: 340, teef: 40, name: 'Dreadnought' }
+  };
+
+  var state = 'title', missionIdx = 0, paused = false;
+  var boss, orks, marines, squads, bullets, pods, pickups, parts, floaters, zones, bunker, dread;
+  var teef = 0, mode = 'follow', waaaghCd = 0, waaaghT = 0, callSel = 0, callCd = 0;
+  var elapsed = 0, spawnT = 0, grubT = 0, incomeT = 0, banner = null, shake = 0, kills = 0, missionTime = 0;
+  var cam = { x: 0, y: 0 }, counterQ = [], hintT = 0, overReason = '';
+  var stats = { kills: 0, called: 0, caps: 0 };
+  // v4: counterattack director + spawn audit log + map-edge drop sites
+  var cat = { st: 'idle', cd: 30, z: null, pod: null, squad: null, t: 0, beaten: 0 }, edgePts = [], spawnLog = [];
+
+  function capUsed() { var n = 0; for (var i = 0; i < orks.length; i++) if (!orks[i].garrison) n += ORK_T[orks[i].type].capW; return n; }
+  function mkOrk(type, x, y) {
+    var T = ORK_T[type];
+    var u = { side: 'ork', type: type, x: x, y: y, r: T.r, hp: T.hp, maxHp: T.hp, sp: T.sp, cd: rnd(0, 0.5), scd: rnd(0, 0.5), face: 0, hurt: 0, anim: rnd(0, 6), waaagh: 0, steer: 0, steerT: 0, target: null, rt: rnd(0, 0.3), slot: Math.random() * TAU, vx: 0, vy: 0 };
+    orks.push(u); return u;
+  }
+  function mkMarine(type, x, y, squad) {
+    var T = MAR_T[type], hp = Math.round(T.hp * DF.mhp * 10) / 10;
+    var u = { side: 'mar', type: type, x: x, y: y, r: T.r, hp: hp, maxHp: hp, sp: T.sp, cd: rnd(0.6, 1.6), face: Math.PI, hurt: 0, anim: rnd(0, 6), steer: 0, steerT: 0, target: null, rt: rnd(0, 0.3), squad: squad, aim: 0, aimAng: 0, burst: 0, burstT: 0, leap: null, leapCd: rnd(1, 3), stomp: 0, stompCd: 2, sweep: 0, sweepT: 0, off: { x: rnd(-40, 40), y: rnd(-40, 40) }, vx: 0, vy: 0 };
+    if (squad) squad.units.push(u);
+    marines.push(u); return u;
+  }
+  function mkSquad(kind, goal, zone) { var s = { units: [], kind: kind, goal: { x: goal.x, y: goal.y }, zone: zone || null, rt: 0 }; squads.push(s); return s; }
+
+  // ---------- particles & text ----------
+  function addPart(p) { if (parts.length < 320) parts.push(p); }
+  function puff(x, y, n, col) {
+    for (var i = 0; i < n; i++) { var a = rnd(0, TAU), s = rnd(20, 90); addPart({ kind: 'puff', x: x + rnd(-6, 6), y: y + rnd(-6, 6), vx: Math.cos(a) * s, vy: Math.sin(a) * s - 20, t: 0, life: rnd(0.5, 0.9), r: rnd(8, 16), col: col || pick(['#e8e4dc', '#cfc9bf', '#b5aea3']) }); }
+  }
+  function junk(x, y, n) {
+    for (var i = 0; i < n; i++) { var a = rnd(0, TAU), s = rnd(80, 200); addPart({ kind: Math.random() < 0.5 ? 'gear' : 'bolt', x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 80, t: 0, life: rnd(0.7, 1.1), r: rnd(4, 7), rot: rnd(0, 6), vr: rnd(-10, 10), col: pick(['#9aa6b4', '#c9b04a', '#7e8a96']) }); }
+  }
+  function sparks(x, y, n, col) {
+    for (var i = 0; i < n; i++) { var a = rnd(0, TAU), s = rnd(60, 180); addPart({ kind: 'spark', x: x, y: y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, t: 0, life: rnd(0.15, 0.3), r: 2, col: col || '#ffe27a' }); }
+  }
+  function floater(x, y, str, col, size) { if (floaters.length < 40) floaters.push({ x: x, y: y, text: str, col: col || '#fff', t: 0, size: size || 16 }); }
+  function showBanner(str, sub, col, dur) { banner = { text: str, sub: sub || '', col: col || '#ffe14d', t: 0, dur: dur || 2.2 }; }
+  function addShake(v) { shake = Math.min(14, Math.max(shake, v)); }
+
+  // ---------- damage ----------
+  function damage(t, dmg, from) {
+    if (!t) return;
+    if (t === boss) { hurtBoss(dmg); return; }
+    if (t === bunker) { if (!bunker.alive) return; bunker.hp -= dmg; bunker.hurt = 0.12; if (bunker.hp <= 0) killBunker(); return; }
+    if (t.isTurret) { if (t.dead) return; t.hp -= dmg; t.hurt = 0.12; if (t.hp <= 0) killTurret(t); return; }
+    if (t.dead) return;
+    t.hp -= dmg; t.hurt = 0.12;
+    if (t.hp <= 0) kill(t);
+  }
+  function hurtBoss(d) {
+    if (state !== 'play' || boss.dead) return;
+    if (boss.dashT > 0 || boss.inv > 0) return;
+    boss.hp -= d; boss.hurt = 0.2; boss.inv = 0.12; boss.calm = 0;
+    sfx.hurt(); addShake(4);
+    floater(boss.x, boss.y - 40, '-' + (Math.round(d * 10) / 10), '#ff7a6b', 18);
+    if (boss.hp <= 0) {
+      boss.hp = 0; boss.dead = true; puff(boss.x, boss.y, 18); junk(boss.x, boss.y, 10); addShake(12);
+      overReason = 'Da Warboss got knocked out!';
+      state = 'over'; sfx.over(); overT = 0;
+    }
+  }
+  var overT = 0;
+  function kill(u) {
+    u.dead = true;
+    puff(u.x, u.y, u.type === 'dread' || u.type === 'kan' ? 16 : 8); junk(u.x, u.y, u.type === 'dread' ? 14 : 4);
+    sfx.poof();
+    if (u.side === 'mar') {
+      stats.kills++;
+      var v = MAR_T[u.type].teef;
+      if (u.type === 'dread') { addShake(14); showBanner('DREADNOUGHT SMASHED!', 'WAAAGH!', '#7dff6b'); sfx.boom(); for (var i = 0; i < 8; i++) pickups.push({ kind: 'teef', x: u.x + rnd(-50, 50), y: u.y + rnd(-50, 50), v: 5, t: 0, life: 25 }); }
+      else pickups.push({ kind: 'teef', x: u.x, y: u.y, v: v, t: 0, life: 14 });
+      if (Math.random() < 0.06) pickups.push({ kind: 'grub', x: u.x + 10, y: u.y, v: 6, t: 0, life: 20 });
+    } else {
+      if (Math.random() < 0.3) floater(u.x, u.y - 20, pick(['Oof!', 'Ow!', 'Boing!']), '#c9ff9a', 14);
+    }
+  }
+  function killBunker() {
+    bunker.alive = false; bunker.hp = 0;
+    walls = walls.filter(function (w) { return !w.bunker; });
+    puff(bunker.x, bunker.y, 30); junk(bunker.x, bunker.y, 20); addShake(16); sfx.boom();
+    for (var i = 0; i < 6; i++) pickups.push({ kind: 'teef', x: bunker.x + rnd(-60, 60), y: bunker.y + rnd(-60, 60), v: 6, t: 0, life: 25 });
+    showBanner('BUNKER SMASHED!', 'Dat\'s how we do it!', '#7dff6b');
+  }
+  function splash(x, y, rad, dmg, side) {
+    var list = side === 'mar' ? orks.concat([boss], liveTurrets()) : marines;
+    for (var i = 0; i < list.length; i++) { var t = list[i]; if (t.dead) continue; if (Math.hypot(t.x - x, t.y - y) < rad + t.r) damage(t, dmg); }
+    if (side === 'ork' && bunker && bunker.alive && Math.hypot(bunker.x - x, bunker.y - y) < rad + bunker.r) damage(bunker, dmg);
+  }
+  function fire(x, y, ang, sp, dmg, side, kind, life, extra) {
+    var b = { x: x, y: y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, dmg: dmg, side: side, kind: kind || 'bullet', life: life || 0.7, t: 0 };
+    if (extra) for (var k in extra) b[k] = extra[k];
+    bullets.push(b); return b;
+  }
+
+  // ---------- missions ----------
+  function freeSpot(R, minD, avoid) {
+    for (var tries = 0; tries < 60; tries++) {
+      var x = 80 + R() * (WW - 160), y = 80 + R() * (WH - 160);
+      if (blockedAt(x, y, 30)) continue;
+      var ok = true; for (var i = 0; i < avoid.length; i++) if (Math.hypot(avoid[i][0] - x, avoid[i][1] - y) < minD) ok = false;
+      if (ok) return { x: x, y: y };
+    }
+    return { x: WW / 2, y: WH / 2 };
+  }
+  function startMission(mi) {
+    missionIdx = mi; var M = MISSIONS[mi];
+    buildMap(mi);
+    orks = []; marines = []; squads = []; bullets = []; pods = []; pickups = []; parts = []; floaters = []; counterQ = [];
+    cat = { st: 'idle', cd: 30, z: null, pod: null, squad: null, t: 0, beaten: 0 }; spawnLog = [];
+    zones = M.zones.map(function (z, i) { return { x: z[0], y: z[1], r: 90, owner: 'mar', prog: -1, name: String.fromCharCode(65 + i), pulse: 0 }; });
+    boss = { side: 'ork', isBoss: true, x: M.camp[0], y: M.camp[1], r: 20, hp: DF.bossHp, maxHp: DF.bossHp, face: 0, klawCd: 0, shootCd: 0, dashT: 0, dashCd: 0, dashA: 0, inv: 0, hurt: 0, swing: 0, anim: 0, calm: 0, dead: false, vx: 0, vy: 0 };
+    bunker = null;
+    if (M.base) {
+      bunker = { x: M.base[0], y: M.base[1], r: 58, hp: Math.round(160 * DF.mhp), maxHp: Math.round(160 * DF.mhp), alive: true, hurt: 0, cd: 3, aim: 0, aimAng: 0, spawnT: 8 };
+      walls.push({ x: bunker.x - 52, y: bunker.y - 46, w: 104, h: 92, bunker: true });
+    }
+    teef = DF.teef; mode = 'follow'; waaaghCd = 6; waaaghT = 0; callCd = 0;
+    cmd = null; buildGrid(); buildEdgePts(); elapsed = 0; missionTime = 0; holdT = 0; holdPaused = false; spawnT = M.spawnEvery * DF.spawn * 0.5; grubT = 30; incomeT = 0; shake = 0;
+    stats = { kills: 0, called: 0, caps: 0 };
+    for (var i = 0; i < 4; i++) mkOrk('slugga', boss.x + rnd(-60, 60), boss.y + rnd(-60, 60));
+    for (var j = 0; j < 2; j++) mkOrk('shoota', boss.x + rnd(-60, 60), boss.y + rnd(-60, 60));
+    orks.forEach(function (o) { resolve(o); });
+    // garrisons
+    zones.forEach(function (z, zi) {
+      var s = mkSquad('guard', z, z);
+      (M.garrison[zi] || ['tac']).forEach(function (t) { var u = mkMarine(t, z.x + rnd(-50, 50), z.y + rnd(-50, 50), s); resolve(u); });
+    });
+    dread = null;
+    if (M.boss) { var ds = mkSquad('guard', { x: M.boss[0], y: M.boss[1] }, null); dread = mkMarine('dread', M.boss[0], M.boss[1], ds); }
+    var R = mkRng(M.seed * 31 + 7), avoid = [[M.camp[0], M.camp[1]]];
+    zones.forEach(function (z) { avoid.push([z.x, z.y]); });
+    for (var s2 = 0; s2 < 8; s2++) { var p = freeSpot(R, 160, avoid); pickups.push({ kind: 'scrap', x: p.x, y: p.y, v: 12, t: 0, life: 1e9 }); avoid.push([p.x, p.y]); }
+    for (var g = 0; g < 3; g++) { var q = freeSpot(R, 160, avoid); pickups.push({ kind: 'grub', x: q.x, y: q.y, v: 8, t: 0, life: 1e9 }); avoid.push([q.x, q.y]); }
+    cam.x = clamp(boss.x - W / 2, 0, WW - W); cam.y = clamp(boss.y - H / 2, 0, WH - H);
+    state = 'play'; paused = false;
+    showBanner('MISSION ' + (mi + 1) + ': ' + M.name.toUpperCase(), M.goal, '#ffe14d', 3);
+    sfx.waaagh();
+  }
+  function saveProgress() { try { localStorage.setItem(SAVE_KEY, JSON.stringify({ m: missionIdx, d: diffKey })); } catch (e) {} }
+  function loadProgress() { try { var s = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (s && typeof s.m === 'number') return s; } catch (e) {} return null; }
+
+  // v4: Marines only drop in from the MAP EDGES (or walk out of their own base), far from every Ork beacon and off-screen from the Warboss.
+  function buildEdgePts() {
+    edgePts = [];
+    for (var x = 90; x <= WW - 90; x += 110) { edgePts.push({ x: x, y: 90 }); edgePts.push({ x: x, y: WH - 90 }); }
+    for (var y = 200; y <= WH - 200; y += 110) { edgePts.push({ x: 90, y: y }); edgePts.push({ x: WW - 90, y: y }); }
+    edgePts = edgePts.filter(function (p) { return !blockedAt(p.x, p.y, 50); });
+  }
+  function heldZones() { return zones.filter(function (z) { return z.owner === 'ork'; }); }
+  function spawnSite(prefZone) {
+    var M = MISSIONS[missionIdx], held = heldZones(), mins = [900, 800, 700, 600], c = [], used = 0;
+    for (var mi = 0; mi < mins.length && !c.length; mi++) {
+      used = mins[mi];
+      c = edgePts.filter(function (p) {
+        for (var i = 0; i < held.length; i++) if (Math.hypot(p.x - held[i].x, p.y - held[i].y) < used) return false;
+        if (Math.hypot(p.x - boss.x, p.y - boss.y) < 680) return false;
+        if (Math.hypot(p.x - M.camp[0], p.y - M.camp[1]) < 450) return false;
+        for (var k = 0; k < pods.length; k++) if (Math.hypot(p.x - pods[k].x, p.y - pods[k].y) < 220) return false;
+        return true;
+      });
+    }
+    if (!c.length) return null;
+    var ref = prefZone || boss;
+    c.sort(function (a, b) { return Math.hypot(a.x - ref.x, a.y - ref.y) - Math.hypot(b.x - ref.x, b.y - ref.y); });
+    var p2 = c[Math.floor(Math.random() * Math.min(5, c.length))];
+    return { x: p2.x, y: p2.y, minD: used };
+  }
+  function logSpawn(kind, x, y) {
+    var md = 1e9; zones.forEach(function (z) { if (z.owner === 'ork') md = Math.min(md, Math.hypot(z.x - x, z.y - y)); });
+    spawnLog.push({ t: Math.round(missionTime), kind: kind, x: Math.round(x), y: Math.round(y), toHeld: md > 1e8 ? null : Math.round(md), toBoss: Math.round(Math.hypot(boss.x - x, boss.y - y)) });
+    if (spawnLog.length > 400) spawnLog.shift();
+  }
+  function spawnSquad(goalZone, forced) {
+    var M = MISSIONS[missionIdx];
+    if (marines.length >= DF.mcap && !forced) return null;
+    var size = Math.min(6 + DF.squad, 3 + DF.squad + Math.floor(elapsed / 90));
+    if (goalZone) size = Math.min(9, size + 3);
+    var types = [];
+    for (var i = 0; i < size; i++) types.push(i === 0 ? 'tac' : pick(M.types));
+    if (bunker && bunker.alive && !goalZone && Math.random() < 0.6) {
+      var s = mkSquad('attack', { x: bunker.x - 100, y: bunker.y }, null);
+      types.forEach(function (t, k) { var u = mkMarine(t, bunker.x - 80 + rnd(-20, 20), bunker.y + (k - size / 2) * 22, s); resolve(u); puff(u.x, u.y, 2); });
+      logSpawn('base', bunker.x, bunker.y);
+      squadGoal(s); return true;
+    }
+    var p = spawnSite(goalZone);
+    if (!p) return null;
+    var pod = { x: p.x, y: p.y, t: 2.2, types: types, goalZone: goalZone || null, landed: false, age: 0, squad: null };
+    pods.push(pod); logSpawn(goalZone ? 'counter' : 'wave', p.x, p.y);
+    return pod;
+  }
+  function squadGoal(s) {
+    var c = { x: 0, y: 0 }, n = 0;
+    s.units.forEach(function (u) { if (!u.dead) { c.x += u.x; c.y += u.y; n++; } });
+    if (!n) return; c.x /= n; c.y /= n;
+    if (s.kind === 'guard') {
+      if (s.zone && s.zone.owner !== 'mar') s.kind = 'attack';
+      else {
+        if (Math.hypot(boss.x - s.goal.x, boss.y - s.goal.y) < 330) { s.chase = true; } else s.chase = false;
+        return;
+      }
+    }
+    if (s.kind === 'counter') {
+      if (s.zone && s.zone.owner === 'ork') s.goal = { x: s.zone.x, y: s.zone.y };
+      else s.kind = 'attack';
+    }
+    if (s.kind !== 'counter') s.goal = { x: boss.x, y: boss.y };
+    var pth = findPath(c.x, c.y, s.goal.x, s.goal.y);
+    s.path = pth.length > 1 ? pth : null; s.pv = (s.pv || 0) + 1;
+  }
+
+  // ---------- movement ----------
+  var STEER = [0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.1, -2.1];
+  function steer(u, tx, ty, spd, dt, flying) {
+    var dx = tx - u.x, dy = ty - u.y, d = Math.hypot(dx, dy);
+    if (d < 3) { u.vx *= 0.8; u.vy *= 0.8; return; }
+    var a = Math.atan2(dy, dx), look = Math.min(d, u.r + 22), chosen = null;
+    u.steerT -= dt;
+    if (u.steerT > 0 && u.steer) { var aa = a + u.steer; if (!blockedAt(u.x + Math.cos(aa) * look, u.y + Math.sin(aa) * look, u.r * 0.9, flying)) chosen = aa; }
+    if (chosen === null) for (var i = 0; i < STEER.length; i++) {
+      var off = STEER[i] * (u.side === 'mar' ? -1 : 1), ca = a + off;
+      if (!blockedAt(u.x + Math.cos(ca) * look, u.y + Math.sin(ca) * look, u.r * 0.9, flying)) { chosen = ca; if (off) { u.steer = off; u.steerT = 0.6; } break; }
+    }
+    if (chosen === null) chosen = a + Math.PI * 0.7;
+    var s = Math.min(spd * dt, d);
+    u.x += Math.cos(chosen) * s; u.y += Math.sin(chosen) * s; u.vx = Math.cos(chosen) * spd; u.vy = Math.sin(chosen) * spd;
+    u.anim += dt * spd / 12;
+  }
+  function separate(list, dt) {
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i]; if (a.dead) continue;
+      for (var j = i + 1; j < list.length; j++) {
+        var b = list[j]; if (b.dead) continue;
+        var dx = b.x - a.x, dy = b.y - a.y, rr2 = a.r + b.r;
+        if (Math.abs(dx) > rr2 || Math.abs(dy) > rr2) continue;
+        var d = Math.hypot(dx, dy);
+        if (d < rr2 && d > 0.01) { var push = (rr2 - d) * 0.5, nx = dx / d, ny = dy / d; var wa = a.type === 'dread' ? 0.1 : 1, wb = b.type === 'dread' ? 0.1 : 1; a.x -= nx * push * wa; a.y -= ny * push * wa; b.x += nx * push * wb; b.y += ny * push * wb; }
+      }
+    }
+  }
+  function nearestEnemy(u, list, range, needLOS) {
+    var best = null, bd = range;
+    for (var i = 0; i < list.length; i++) {
+      var t = list[i]; if (t.dead) continue;
+      var d = Math.hypot(t.x - u.x, t.y - u.y) - t.r;
+      if (d < bd && (!needLOS || hasLOS(u.x, u.y, t.x, t.y))) { bd = d; best = t; }
+    }
+    return best;
+  }
+
+  // ---------- AI ----------
+  function hasLOS2(x1, y1, x2, y2) { for (var i = 0; i < walls.length; i++) if (!walls[i].bunker && !walls[i].fort && segHitsRect(x1, y1, x2, y2, walls[i])) return false; return true; }
+  var foes = [], chargeGoal = null;
+  function computeChargeGoal() {
+    var best = null, bd = 1e9;
+    zones.forEach(function (z) { if (z.owner !== 'ork') { var d = Math.hypot(z.x - boss.x, z.y - boss.y); if (d < bd) { bd = d; best = z; } } });
+    if (best) return { x: best.x, y: best.y };
+    if (dread && !dread.dead) return { x: dread.x, y: dread.y };
+    if (bunker && bunker.alive) return { x: bunker.x - 70, y: bunker.y };
+    return { x: boss.x, y: boss.y };
+  }
+  function updOrk(u, dt, idx) {
+    var T = ORK_T[u.type], mul = u.waaagh > 0 ? 1.6 : 1;
+    if (u.waaagh > 0) u.waaagh -= dt;
+    u.cd -= dt; u.scd -= dt; u.hurt -= dt; u.rt -= dt;
+    var gar = u.garrison, follow = mode === 'follow' && !gar;
+    if (u.rt <= 0) {
+      u.rt = 0.3;
+      var range = gar ? 290 : follow ? 240 : 300;
+      var t = nearestEnemy(u, marines, range, true);
+      if (gar && t && Math.hypot(t.x - gar.x, t.y - gar.y) > 190) t = null;
+      if (follow && t && Math.hypot(t.x - boss.x, t.y - boss.y) > 420) t = null;
+      if (!t && !gar && bunker && bunker.alive && Math.hypot(bunker.x - u.x, bunker.y - u.y) < range + 70 && (!follow || Math.hypot(bunker.x - boss.x, bunker.y - boss.y) < 450)) t = bunker;
+      u.target = t;
+    }
+    var tg = u.target;
+    if (tg && (tg.dead || (tg === bunker && !bunker.alive))) { tg = u.target = null; }
+    if (follow && Math.hypot(u.x - boss.x, u.y - boss.y) > 460) tg = null;
+    if (gar && tg && Math.hypot(u.x - gar.x, u.y - gar.y) > 175) tg = null;
+    var spd = u.sp * (u.waaagh > 0 ? 1.6 : 1);
+    if (tg) {
+      var d = Math.hypot(tg.x - u.x, tg.y - u.y) - tg.r - u.r;
+      var ang = Math.atan2(tg.y - u.y, tg.x - u.x); u.face = ang;
+      var shot = false;
+      if (T.range && d < T.range && hasLOS2(u.x, u.y, tg.x, tg.y)) {
+        shot = true;
+        if (u.scd <= 0) { fire(u.x + Math.cos(ang) * 14, u.y + Math.sin(ang) * 14, ang + rnd(-0.12, 0.12), 520, T.sdmg * mul, 'ork', 'dakka', 0.55); u.scd = T.scd * rnd(0.9, 1.2) / (u.waaagh > 0 ? 1.3 : 1); if (Math.random() < 0.3) sfx.shoot(); }
+      }
+      if (d < 8) {
+        if (u.cd <= 0) { damage(tg, T.melee * mul); u.cd = T.mcd; sparks((u.x + tg.x) / 2, (u.y + tg.y) / 2, 3); if (Math.random() < 0.4) sfx.hit(); u.lunge = 0.15; }
+      } else if (!(shot && u.type === 'shoota')) steer(u, tg.x, tg.y, spd, dt);
+    } else {
+      var gx, gy;
+      if (gar) { gx = gar.x + Math.cos(u.slot) * 50; gy = gar.y + Math.sin(u.slot) * 50; }
+      else if (follow) { var rad = 60 + (idx % 3) * 24; gx = boss.x + Math.cos(u.slot) * rad; gy = boss.y + Math.sin(u.slot) * rad; }
+      else { gx = chargeGoal.x + Math.cos(u.slot) * 45; gy = chargeGoal.y + Math.sin(u.slot) * 45; }
+      var dd = Math.hypot(gx - u.x, gy - u.y);
+      if (dd > 24) steer(u, gx, gy, spd * (dd > 220 ? 1.35 : 1), dt);
+      else { u.vx *= 0.8; u.vy *= 0.8; }
+      if (dd > 10) u.face = Math.atan2(gy - u.y, gx - u.x);
+    }
+    if (u.lunge > 0) u.lunge -= dt;
+    resolve(u);
+  }
+  function marineFire(u) {
+    var a = u.aimAng, x = u.x + Math.cos(a) * 16, y = u.y + Math.sin(a) * 16;
+    if (u.type === 'tac') { u.burst = 3; u.burstT = 0; u.cd = rnd(1.9, 2.5); }
+    else if (u.type === 'scout') { fire(x, y, a, 620, 1.3 * DF.dmg, 'mar', 'bolt', 0.7); sfx.bolt(); u.cd = rnd(1.6, 2.1); }
+    else if (u.type === 'dev') { fire(x, y, a, 430, 4 * DF.dmg, 'mar', 'heavy', 1.1, { splash: 40 }); sfx.heavy(); u.cd = rnd(3.4, 4.0); }
+  }
+  function updMar(u, dt) {
+    u.hurt -= dt; u.cd -= dt; u.rt -= dt; u.leapCd -= dt; u.stompCd -= dt;
+    if (u.leap) {
+      var L = u.leap; L.t -= dt;
+      if (L.phase === 'aim') { if (L.t <= 0) { L.phase = 'fly'; L.t = 0.45; L.sx = u.x; L.sy = u.y; puff(u.x, u.y, 3); } return; }
+      var k = 1 - L.t / 0.45; k = clamp(k, 0, 1);
+      u.x = L.sx + (L.tx - L.sx) * k; u.y = L.sy + (L.ty - L.sy) * k; u.hop = Math.sin(k * Math.PI) * 60;
+      if (L.t <= 0) { u.leap = null; u.hop = 0; splash(u.x, u.y, 55, 2 * DF.dmg, 'mar'); puff(u.x, u.y, 6, '#d9c7a8'); addShake(3); sfx.boom(); u.leapCd = rnd(4.5, 6); u.cd = 0.5; resolve(u); }
+      return;
+    }
+    if (u.type === 'dread') { updDread(u, dt); return; }
+    if (u.rt <= 0) { u.rt = 0.35; var sight = u.type === 'assault' ? 330 : MAR_T[u.type].range + 70; u.target = nearestEnemy(u, foes, sight, true); }
+    var t = u.target; if (t && t.dead) t = u.target = null;
+    if (u.aim > 0) {
+      u.aim -= dt;
+      if (t && u.type !== 'dev') { var want = Math.atan2(t.y - u.y, t.x - u.x); u.aimAng += clamp(angDiff(want, u.aimAng), -1.3 * dt, 1.3 * dt); }
+      u.face = u.aimAng;
+      if (u.aim <= 0) marineFire(u);
+      return;
+    }
+    if (u.burst > 0) {
+      u.burstT -= dt;
+      if (u.burstT <= 0) { u.burst--; u.burstT = 0.11; fire(u.x + Math.cos(u.aimAng) * 16, u.y + Math.sin(u.aimAng) * 16, u.aimAng + rnd(-0.07, 0.07), 480, 1 * DF.dmg, 'mar', 'bolt', 0.75); sfx.bolt(); }
+      return;
+    }
+    var sq = u.squad, goal = sq ? sq.goal : { x: boss.x, y: boss.y };
+    if (sq && sq.kind === 'guard' && sq.chase) goal = { x: boss.x, y: boss.y };
+    else if (sq && sq.path && sq.kind !== 'guard') {
+      if (u.pv !== sq.pv) { u.pv = sq.pv; u.pi = 1; }
+      while (u.pi < sq.path.length - 1 && Math.hypot(sq.path[u.pi].x - u.x, sq.path[u.pi].y - u.y) < 45) u.pi++;
+      goal = sq.path[u.pi];
+    }
+    if (t) {
+      var d = Math.hypot(t.x - u.x, t.y - u.y) - t.r - u.r, ang = Math.atan2(t.y - u.y, t.x - u.x);
+      u.face = ang;
+      if (d < 7) { if (u.cd <= 0) { damage(t, (u.type === 'assault' ? 1.5 : 1) * DF.dmg); u.cd = u.type === 'assault' ? 0.6 : 0.9; sparks((u.x + t.x) / 2, (u.y + t.y) / 2, 3, '#9fd3ff'); } return; }
+      if (u.type === 'assault') {
+        if (u.leapCd <= 0 && d > 100 && d < 330) { var lx = t.x, ly = t.y; if (!blockedAt(lx, ly, u.r)) { u.leap = { phase: 'aim', t: 0.75, tx: lx, ty: ly }; return; } }
+        steer(u, t.x, t.y, u.sp, dt); resolve(u); return;
+      }
+      var range = MAR_T[u.type].range;
+      if (d < range && hasLOS2(u.x, u.y, t.x, t.y)) {
+        if (u.cd <= 0) { u.aim = u.type === 'tac' ? 0.55 : u.type === 'scout' ? 0.6 : 1.1; u.aimAng = ang; return; }
+        if (u.type === 'scout' && d < 170) { steer(u, u.x - Math.cos(ang) * 60, u.y - Math.sin(ang) * 60, u.sp, dt); resolve(u); }
+        return;
+      }
+      if (!(sq && sq.kind === 'guard' && !sq.chase && Math.hypot(u.x - sq.goal.x, u.y - sq.goal.y) > 260)) { steer(u, t.x, t.y, u.sp, dt); resolve(u); return; }
+    }
+    var gx = goal.x + u.off.x, gy = goal.y + u.off.y, dd = Math.hypot(gx - u.x, gy - u.y);
+    if (dd > 20) { steer(u, gx, gy, u.sp, dt); u.face = Math.atan2(gy - u.y, gx - u.x); }
+    resolve(u);
+  }
+  function updDread(u, dt) {
+    if (u.rt <= 0) { u.rt = 0.4; u.target = nearestEnemy(u, foes, 380, true); }
+    var t = u.target; if (t && t.dead) t = u.target = null;
+    if (u.stomp > 0) { u.stomp -= dt; if (u.stomp <= 0) { splash(u.x, u.y, 110, 3 * DF.dmg, 'mar'); foes.forEach(function (f) { var d = Math.hypot(f.x - u.x, f.y - u.y); if (d < 130 && d > 1 && f !== boss) { f.x += (f.x - u.x) / d * 50; f.y += (f.y - u.y) / d * 50; resolve(f); } }); puff(u.x, u.y + 20, 12, '#d9c7a8'); addShake(10); sfx.boom(); u.stompCd = 4; } return; }
+    if (u.sweep > 0) { u.sweep -= dt; if (u.sweep <= 0) { u.sweepT = 1.2; u.burstT = 0; } return; }
+    if (u.sweepT > 0) {
+      u.sweepT -= dt; u.burstT -= dt;
+      if (u.burstT <= 0) { u.burstT = 0.085; var a = u.aimAng + Math.sin(u.sweepT * 5) * 0.28; fire(u.x + Math.cos(a) * 36, u.y + Math.sin(a) * 36, a, 470, 1 * DF.dmg, 'mar', 'bolt', 0.85); if (Math.random() < 0.5) sfx.bolt(); }
+      return;
+    }
+    var close = false; foes.forEach(function (f) { if (Math.hypot(f.x - u.x, f.y - u.y) < 90 + f.r) close = true; });
+    if (close && u.stompCd <= 0) { u.stomp = 0.85; return; }
+    if (t && u.cd <= 0) { u.sweep = 1.0; u.aimAng = Math.atan2(t.y - u.y, t.x - u.x); u.face = u.aimAng; u.cd = 3.3; return; }
+    var db = Math.hypot(boss.x - u.x, boss.y - u.y);
+    var g = db < 650 ? boss : u.squad.goal;
+    if (Math.hypot(g.x - u.x, g.y - u.y) > 150) { steer(u, g.x, g.y, u.sp, dt); u.face = Math.atan2(g.y - u.y, g.x - u.x); }
+    resolve(u);
+  }
+  function updBunker(dt) {
+    if (!bunker || !bunker.alive) return;
+    bunker.hurt -= dt; bunker.cd -= dt; bunker.spawnT -= dt;
+    if (bunker.aim > 0) { bunker.aim -= dt; if (bunker.aim <= 0) { var a = bunker.aimAng; fire(bunker.x + Math.cos(a) * 50, bunker.y + Math.sin(a) * 50, a, 440, 3 * DF.dmg, 'mar', 'heavy', 1.1, { splash: 36 }); sfx.heavy(); } }
+    else if (bunker.cd <= 0) {
+      var t = null, bd = 430;
+      foes.forEach(function (f) { var d = Math.hypot(f.x - bunker.x, f.y - bunker.y); if (d < bd && hasLOS2(bunker.x, bunker.y, f.x, f.y)) { bd = d; t = f; } });
+      if (t) { bunker.aim = 0.9; bunker.aimAng = Math.atan2(t.y - bunker.y, t.x - bunker.x); bunker.cd = 3.2; }
+    }
+    if (bunker.spawnT <= 0) { bunker.spawnT = 32 * DF.spawn; if (marines.length < DF.mcap) { var s = mkSquad('attack', { x: bunker.x - 100, y: bunker.y }, null); var n = 2 + DF.squad; for (var i = 0; i < n; i++) { var u = mkMarine(i ? pick(MISSIONS[missionIdx].types) : 'tac', bunker.x - 85, bunker.y + (i - n / 2) * 24, s); resolve(u); } squadGoal(s); } }
+  }
+
+
+  // ---------- v2: Diablo-style right-click movement ----------
+  var CS = 40, GW = WW / CS, GH = WH / CS, grid = null, cmd = null;
+  function buildGrid() {
+    grid = new Uint8Array(GW * GH);
+    for (var gy = 0; gy < GH; gy++) for (var gx = 0; gx < GW; gx++) grid[gy * GW + gx] = blockedAt(gx * CS + CS / 2, gy * CS + CS / 2, 20) ? 1 : 0;
+  }
+  function gOk(gx, gy) { return gx >= 0 && gy >= 0 && gx < GW && gy < GH && !grid[gy * GW + gx]; }
+  function segClear(x1, y1, x2, y2) {
+    for (var i = 0; i < walls.length; i++) { var R = walls[i], E = { x: R.x - 18, y: R.y - 18, w: R.w + 36, h: R.h + 36 }; if (segHitsRect(x1, y1, x2, y2, E)) return false; }
+    for (var j = 0; j < water.length; j++) { var Rw = water[j], Ew = { x: Rw.x - 12, y: Rw.y - 12, w: Rw.w + 24, h: Rw.h + 24 }; if (segHitsRect(x1, y1, x2, y2, Ew)) return false; }
+    return true;
+  }
+  function nearestOpen(x, y) {
+    var gx = clamp(Math.floor(x / CS), 0, GW - 1), gy = clamp(Math.floor(y / CS), 0, GH - 1);
+    if (gOk(gx, gy)) return gy * GW + gx;
+    for (var rad = 1; rad < 8; rad++) { var best = -1, bd = 1e9;
+      for (var dy = -rad; dy <= rad; dy++) for (var dx = -rad; dx <= rad; dx++) { if (Math.max(Math.abs(dx), Math.abs(dy)) !== rad) continue; var nx = gx + dx, ny = gy + dy; if (!gOk(nx, ny)) continue; var d = Math.hypot(nx * CS + CS / 2 - x, ny * CS + CS / 2 - y); if (d < bd) { bd = d; best = ny * GW + nx; } }
+      if (best >= 0) return best; }
+    return -1;
+  }
+  function findPath(sx, sy, tx, ty) {
+    if (segClear(sx, sy, tx, ty) && !blockedAt(tx, ty, 20)) return [{ x: tx, y: ty }];
+    if (!grid) buildGrid();
+    var s = nearestOpen(sx, sy), gI = nearestOpen(tx, ty);
+    if (s < 0 || gI < 0) return [{ x: tx, y: ty }];
+    var N = GW * GH, gsc = new Float32Array(N).fill(1e9), par = new Int32Array(N).fill(-1), closed = new Uint8Array(N), open = [s];
+    function cx(i) { return (i % GW) * CS + CS / 2; } function cy(i) { return Math.floor(i / GW) * CS + CS / 2; }
+    function hf(i) { return Math.hypot(cx(i) - tx, cy(i) - ty); }
+    gsc[s] = 0;
+    var found = false, guard = 0;
+    while (open.length && guard++ < 6000) {
+      var bi = 0, bf = gsc[open[0]] + hf(open[0]);
+      for (var k = 1; k < open.length; k++) { var f = gsc[open[k]] + hf(open[k]); if (f < bf) { bf = f; bi = k; } }
+      var cur = open[bi]; open[bi] = open[open.length - 1]; open.pop();
+      if (cur === gI) { found = true; break; }
+      if (closed[cur]) continue; closed[cur] = 1;
+      var gx = cur % GW, gy = Math.floor(cur / GW);
+      for (var dy = -1; dy <= 1; dy++) for (var dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue; var nx = gx + dx, ny = gy + dy;
+        if (!gOk(nx, ny)) continue;
+        if (dx && dy && (!gOk(gx + dx, gy) || !gOk(gx, gy + dy))) continue;
+        var ni = ny * GW + nx; if (closed[ni]) continue;
+        var ng = gsc[cur] + (dx && dy ? 56.6 : 40);
+        if (ng < gsc[ni]) { gsc[ni] = ng; par[ni] = cur; open.push(ni); }
+      }
+    }
+    if (!found) return [{ x: tx, y: ty }];
+    var cells = [], i2 = gI; while (i2 >= 0) { cells.push(i2); i2 = par[i2]; } cells.reverse();
+    var pts = cells.map(function (i) { return { x: cx(i), y: cy(i) }; });
+    pts[0] = { x: sx, y: sy };
+    pts.push(blockedAt(tx, ty, 20) ? { x: cx(gI), y: cy(gI) } : { x: tx, y: ty });
+    var out = [], from = pts[0], i3 = 1;
+    while (i3 < pts.length) {
+      var j = pts.length - 1;
+      while (j > i3 && !segClear(from.x, from.y, pts[j].x, pts[j].y)) j--;
+      out.push(pts[j]); from = pts[j]; i3 = j + 1;
+    }
+    return out;
+  }
+  function cmdAt(sx, sy, kind, target) {
+    cmd = { x: clamp(sx, 10, WW - 10), y: clamp(sy, 10, WH - 10), kind: kind || 'move', target: target || null, path: null, i: 0, t: 0, rt: 0, marker: kind || 'move', bx: boss.x, by: boss.y, stuck: 0, stuckN: 0 };
+    cmd.path = findPath(boss.x, boss.y, cmd.x, cmd.y);
+  }
+  function pickCmd(mx, my) {
+    if (state !== 'play' || paused) return;
+    var wx = mx + cam.x, wy = my + cam.y, best = null, bd = 1e9;
+    marines.forEach(function (m) { if (m.dead) return; var d = Math.hypot(m.x - wx, m.y - wy); if (d < m.r + 14 && d < bd) { bd = d; best = m; } });
+    if (best) return cmdAt(best.x, best.y, 'attack', best);
+    if (bunker && bunker.alive && Math.abs(wx - bunker.x) < 60 && Math.abs(wy - bunker.y) < 54) return cmdAt(bunker.x, bunker.y, 'attack', bunker);
+    var pk = null; bd = 1e9;
+    pickups.forEach(function (p) { if (p.kind === 'teef') return; var d = Math.hypot(p.x - wx, p.y - wy); if (d < 30 && d < bd) { bd = d; pk = p; } });
+    if (pk) return cmdAt(pk.x, pk.y, pk.kind, pk);
+    cmdAt(wx, wy, 'move');
+  }
+  function updateCmd(I, dt) {
+    if (mouse.rdown && state === 'play' && !paused && !hitButton(mouse)) {
+      var wx = mouse.x + cam.x, wy = mouse.y + cam.y;
+      if (cmd && cmd.kind === 'move') {
+        if (Math.hypot(wx - cmd.x, wy - cmd.y) > 14 && Math.hypot(wx - boss.x, wy - boss.y) > 14) { cmd.x = wx; cmd.y = wy; cmd.path = findPath(boss.x, boss.y, wx, wy); cmd.i = 0; cmd.t = 0; }
+      } else if (!cmd && Math.hypot(wx - boss.x, wy - boss.y) > 30) cmdAt(wx, wy, 'move');
+    }
+    if (!cmd) return;
+    cmd.t += dt;
+    if (mouse.rdown) cmd.t = Math.min(cmd.t, 0.2);
+    var hold = false;
+    if (cmd.kind === 'attack') {
+      var T = cmd.target;
+      if (!T || T.dead || (T === bunker && !bunker.alive)) { cmd = null; return; }
+      cmd.rt -= dt;
+      if (cmd.rt <= 0) {
+        cmd.rt = 0.3;
+        cmd.x = T.x; cmd.y = T.y;
+        if (T === bunker) { cmd.x = boss.x < T.x ? T.x - 74 : T.x + 74; if (Math.abs(boss.x - T.x) < 50) { cmd.x = boss.x; cmd.y = boss.y < T.y ? T.y - 68 : T.y + 68; } }
+        cmd.path = findPath(boss.x, boss.y, cmd.x, cmd.y); cmd.i = 0;
+      }
+      var dd = Math.hypot(T.x - boss.x, T.y - boss.y);
+      if (dd < 62 + T.r && (T !== bunker || true)) { I.faceTo = Math.atan2(T.y - boss.y, T.x - boss.x); I.klaw = true; return; }
+    } else if (cmd.kind !== 'move') {
+      if (pickups.indexOf(cmd.target) < 0 && Math.hypot(cmd.x - boss.x, cmd.y - boss.y) < 26) { cmd = null; return; }
+    }
+    var path = cmd.path || [];
+    while (cmd.i < path.length - 1 && Math.hypot(path[cmd.i].x - boss.x, path[cmd.i].y - boss.y) < 26 && segClear(boss.x, boss.y, path[cmd.i + 1].x, path[cmd.i + 1].y)) cmd.i++;
+    var wp = path[cmd.i];
+    if (!wp) { cmd = null; return; }
+    var ddx = wp.x - boss.x, ddy = wp.y - boss.y, dl = Math.hypot(ddx, ddy);
+    var last = cmd.i >= path.length - 1;
+    if (last && dl < (cmd.kind === 'attack' ? 24 : 9)) { if (!mouse.rdown || cmd.kind !== 'move') cmd = null; return; }
+    I.cx = ddx / (dl || 1); I.cy = ddy / (dl || 1);
+    if (Math.hypot(boss.x - cmd.bx, boss.y - cmd.by) > 12) { cmd.bx = boss.x; cmd.by = boss.y; cmd.stuck = 0; }
+    else { cmd.stuck += dt; if (cmd.stuck > 0.9) { cmd.stuck = 0; buildGrid(); cmd.path = findPath(boss.x, boss.y, cmd.x, cmd.y); cmd.i = 0; cmd.stuckN++; if (cmd.stuckN > 4) cmd = null; } }
+  }
+
+
+  // ---------- v3: saving progress ----------
+  // Save record: { v: 3, unlocked: 1..4 (highest mission you can pick), done: [bool x4], diff: key, best: { "<mission>:<diff>": { t: seconds, k: kills } } }
+  var SAVE3 = 'orkWarbossSave3';
+  var memSave = null, storageOK = false, saveMsg = '', saveMsgT = 0, lastCode = '';
+  try { localStorage.setItem(SAVE3 + 'Test', '1'); localStorage.removeItem(SAVE3 + 'Test'); storageOK = true; } catch (e) { storageOK = false; }
+  function freshSave() { return { v: 3, unlocked: 1, done: [false, false, false, false], diff: 'normal', best: {} }; }
+  function normSave(s) {
+    if (!s || typeof s !== 'object') return null;
+    var o = freshSave();
+    if (typeof s.m === 'number' && s.v !== 3) { // old v1/v2 save { m, d }
+      o.unlocked = clamp(s.m + 1, 1, 4); for (var i = 0; i < s.m && i < 4; i++) o.done[i] = true;
+      if (DIFFS[s.d]) o.diff = s.d; return o;
+    }
+    o.unlocked = clamp(Math.floor(+s.unlocked || 1), 1, 4);
+    if (Array.isArray(s.done)) for (var j = 0; j < 4; j++) o.done[j] = !!s.done[j];
+    if (DIFFS[s.diff]) o.diff = s.diff;
+    if (s.best && typeof s.best === 'object') o.best = s.best;
+    return o;
+  }
+  function loadSave() {
+    if (storageOK) { try { var s = normSave(JSON.parse(localStorage.getItem(SAVE3) || 'null')) || normSave(JSON.parse(localStorage.getItem(SAVE_KEY) || 'null')); if (s) { memSave = s; return s; } } catch (e) {} }
+    return memSave;
+  }
+  function writeSave(s) {
+    memSave = s;
+    if (storageOK) { try { localStorage.setItem(SAVE3, JSON.stringify(s)); return true; } catch (e) { storageOK = false; } }
+    return false;
+  }
+  function clearSave() { memSave = null; if (storageOK) { try { localStorage.removeItem(SAVE3); localStorage.removeItem(SAVE_KEY); } catch (e) {} } }
+  function hasProgress(s) { return !!s && (s.unlocked > 1 || s.done.some(function (d) { return d; })); }
+  // Mission Code: 3 Ork words = 12 bits: unlocked (2) + difficulty (2) + done mask (4) + check (4)
+  var CODE_WORDS = ['GROT', 'DAKKA', 'STOMP', 'WAAAGH', 'ZOGG', 'CHOPPA', 'SQUIG', 'TEEF', 'KRUMP', 'NOBZ', 'SNIK', 'MEKBOY', 'GORK', 'MORK', 'SMASH', 'BOYZ'];
+  function codeCheck(a, b) { return ((a * 5 + b * 3 + 7) ^ 0x9) & 15; }
+  function makeCode(s) {
+    var dm = ['easy', 'normal', 'hard'].indexOf(s.diff); if (dm < 0) dm = 1;
+    var done = 0; for (var i = 0; i < 4; i++) if (s.done[i]) done |= 1 << i;
+    var a = (s.unlocked - 1) | (dm << 2), b = done, k = codeCheck(a, b);
+    return CODE_WORDS[a] + '-' + CODE_WORDS[b] + '-' + CODE_WORDS[k];
+  }
+  function readCode(str) {
+    var parts = String(str || '').toUpperCase().split(/[^A-Z]+/).filter(function (x) { return x; });
+    if (parts.length === 1 && parts[0].length > 0) return null;
+    if (parts.length !== 3) return null;
+    var idx = parts.map(function (w) { return CODE_WORDS.indexOf(w); });
+    if (idx.some(function (i) { return i < 0; })) return null;
+    if (codeCheck(idx[0], idx[1]) !== idx[2]) return null;
+    var un = (idx[0] & 3) + 1, dm = (idx[0] >> 2) & 3; if (dm > 2) return null;
+    var done = [false, false, false, false]; for (var i = 0; i < 4; i++) done[i] = !!(idx[1] & (1 << i));
+    return { v: 3, unlocked: un, done: done, diff: ['easy', 'normal', 'hard'][dm], best: {} };
+  }
+  function mergeSave(oldS, add) {
+    var o = oldS ? JSON.parse(JSON.stringify(oldS)) : freshSave();
+    o.unlocked = Math.max(o.unlocked, add.unlocked);
+    for (var i = 0; i < 4; i++) o.done[i] = o.done[i] || add.done[i];
+    o.diff = add.diff; return o;
+  }
+  function recordWin() {
+    var s = loadSave() || freshSave();
+    s.done[missionIdx] = true;
+    s.unlocked = Math.max(s.unlocked, Math.min(4, missionIdx + 2));
+    s.diff = diffKey;
+    var key = missionIdx + ':' + diffKey, bt = s.best[key], t = Math.round(missionTime);
+    if (!bt || t < bt.t) s.best[key] = { t: t, k: stats.kills };
+    var ok = writeSave(s);
+    lastCode = makeCode(s);
+    saveMsg = ok ? '💾 Progress saved!' : '📝 Save this Mission Code! It keeps yer progress.';
+    saveMsgT = 0;
+  }
+  // title-screen modes: null, 'confirm', 'code'
+  var titleMode = null, codePick = [], codeMsg = '', codeTyped = '', confirmFrom = 0;
+  function fmtTime(t) { return Math.floor(t / 60) + ':' + ('0' + Math.floor(t % 60)).slice(-2); }
+  function drawToast(y) {
+    saveMsgT += 1 / 60;
+    var a = Math.min(1, saveMsgT * 3);
+    ctx.save(); ctx.globalAlpha = a;
+    var w = 470;
+    rr(W / 2 - w / 2, y - 19, w, 38, 12, storageOK ? 'rgba(40,110,30,0.92)' : 'rgba(120,80,20,0.92)', '#ffe14d', 2.5);
+    text(saveMsg, W / 2, y + 1, 18, '#fff', 'center', '#000');
+    ctx.restore();
+  }
+  function drawCodeBox(y) {
+    rr(W / 2 - 235, y - 30, 470, 60, 10, 'rgba(0,0,0,0.55)', '#9be07a', 2);
+    text('Mission Code:', W / 2, y - 12, 14, '#b6ff8f', 'center', '#000');
+    text(lastCode, W / 2, y + 12, 24, '#ffe14d', 'center', '#000');
+  }
+
+  // ---------- input ----------
+  var keys = {}, kp = {}, mouse = { x: W / 2, y: H / 2, down: false, active: -99, rdown: false }, now = 0;
+  var touchMode = false, joy = { id: null, ox: 0, oy: 0, x: 0, y: 0 }, touchHold = {}, buttons = [];
+  try { if (window.matchMedia && window.matchMedia('(pointer: coarse)').matches) touchMode = true; } catch (e) {}
+  var pad = { connected: false, note: 0 }, padPrev = [];
+  var autoplay = !!opts.autoplay, bot = { stuckT: 0, lx: 0, ly: 0, wig: 0, wigA: 0 };
+  function onKey(e) {
+    var c = e.code;
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].indexOf(c) >= 0) e.preventDefault();
+    if (!keys[c]) kp[c] = true; keys[c] = true; initAudio();
+    if (state === 'title' && titleMode === 'code') {
+      if (e.key === 'Backspace') { e.preventDefault(); codeTyped = codeTyped.slice(0, -1); codeMsg = ''; }
+      else if (e.key && e.key.length === 1 && /[a-zA-Z \-]/.test(e.key) && codeTyped.length < 40) { codeTyped += e.key.toUpperCase(); codeMsg = ''; }
+    }
+  }
+  function onKeyUp(e) { keys[e.code] = false; }
+  function toLogical(e) { var r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H }; }
+  function hitButton(p) { for (var i = buttons.length - 1; i >= 0; i--) { var b = buttons[i]; if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) return b; } return null; }
+  function onDown(e) {
+    initAudio(); try { canvas.focus(); } catch (er) {}
+    var p = toLogical(e);
+    if (e.pointerType === 'touch') touchMode = true;
+    e.preventDefault();
+    var b = hitButton(p);
+    if (b) { if (b.hold) touchHold[e.pointerId] = b.id; else { sfx.click(); b.cb(); } return; }
+    if (e.pointerType === 'touch' || (touchMode && e.pointerType !== 'mouse')) {
+      if (state === 'play' && p.x < W * 0.5 && joy.id === null) { joy.id = e.pointerId; joy.ox = p.x; joy.oy = p.y; joy.x = p.x; joy.y = p.y; }
+      return;
+    }
+    mouse.x = p.x; mouse.y = p.y; mouse.active = now;
+    if (e.button === 2) { mouse.rdown = true; pickCmd(p.x, p.y); } else mouse.down = true;
+  }
+  function onMove(e) {
+    var p = toLogical(e);
+    if (e.pointerId === joy.id) { joy.x = p.x; joy.y = p.y; return; }
+    if (e.pointerType === 'mouse') { mouse.x = p.x; mouse.y = p.y; mouse.active = now; }
+  }
+  function onUp(e) {
+    if (e.pointerId === joy.id) joy.id = null;
+    delete touchHold[e.pointerId];
+    if (e.pointerType === 'mouse' || !touchMode) { if (e.button === 2) mouse.rdown = false; else mouse.down = false; }
+  }
+  function onCtx(e) { e.preventDefault(); }
+  function onBlur() { keys = {}; mouse.down = false; mouse.rdown = false; touchHold = {}; joy.id = null; }
+  keyTarget.addEventListener('keydown', onKey); keyTarget.addEventListener('keyup', onKeyUp);
+  canvas.addEventListener('pointerdown', onDown); window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp); window.addEventListener('pointercancel', onUp);
+  canvas.addEventListener('contextmenu', onCtx); window.addEventListener('blur', onBlur);
+
+  function readPad() {
+    var gp = null;
+    try { var list = navigator.getGamepads ? navigator.getGamepads() : []; for (var i = 0; i < list.length; i++) if (list[i] && list[i].connected !== false) { gp = list[i]; break; } } catch (e) {}
+    if (!gp) { pad.gp = null; return; }
+    if (!pad.connected) { pad.connected = true; pad.note = 3.5; }
+    pad.gp = gp;
+    var cur = gp.buttons.map(function (b) { return b && (b.pressed || b.value > 0.5); });
+    pad.btn = cur; pad.prs = cur.map(function (v, i) { return v && !padPrev[i]; }); padPrev = cur;
+    pad.val = function (i) { var b = gp.buttons[i]; return b ? (b.value || (b.pressed ? 1 : 0)) : 0; };
+  }
+  function dz(v) { return Math.abs(v) < 0.2 ? 0 : v; }
+  function padP(i) { return pad.gp && pad.prs && pad.prs[i]; }
+
+  function gather() {
+    var I = { mx: 0, my: 0, aim: null, shoot: false, klaw: false, dash: false, waaagh: false, mode: false, call: false, prev: false, next: false, autoAim: false };
+    // v2: WASD removed (right-click moves). Arrow keys stay as a hidden fallback.
+    if (keys.ArrowLeft) I.mx -= 1; if (keys.ArrowRight) I.mx += 1;
+    if (keys.ArrowUp) I.my -= 1; if (keys.ArrowDown) I.my += 1;
+    if (joy.id !== null) { var jx = (joy.x - joy.ox) / 50, jy = (joy.y - joy.oy) / 50, jl = Math.hypot(jx, jy); if (jl > 1) { jx /= jl; jy /= jl; } if (jl > 0.15) { I.mx += jx; I.my += jy; } }
+    if (keys.KeyK || mouse.down) I.shoot = true;
+    if (kp.Space || kp.KeyJ) I.klaw = true;
+    if (kp.ShiftLeft || kp.ShiftRight || kp.KeyL) I.dash = true;
+    if (kp.KeyF || kp.KeyW) I.waaagh = true; if (kp.KeyC) I.mode = true; if (kp.KeyR) I.call = true;
+    if (kp.KeyQ) I.prev = true; if (kp.KeyE) I.next = true;
+    for (var id in touchHold) if (touchHold[id] === 'shoot') { I.shoot = true; I.autoAim = true; }
+    if (mouse.active > now - 3 && !touchMode) I.aim = Math.atan2(mouse.y + cam.y - boss.y, mouse.x + cam.x - boss.x);
+    if (pad.gp) {
+      var g = pad.gp, lx = dz(g.axes[0] || 0), ly = dz(g.axes[1] || 0), rx = g.axes[2] || 0, ry = g.axes[3] || 0;
+      I.mx += lx; I.my += ly;
+      if (pad.btn[12]) I.my -= 0; // d-pad up is call
+      if (Math.hypot(rx, ry) > 0.3) I.aim = Math.atan2(ry, rx);
+      if (pad.btn[2] || pad.val(7) > 0.3) I.shoot = true;
+      if (padP(0)) I.klaw = true; if (padP(1)) I.dash = true; if (padP(3)) I.mode = true;
+      if (padP(6) || padP(10) || padP(11)) I.waaagh = true;
+      if (padP(4) || padP(14)) I.prev = true; if (padP(5) || padP(15)) I.next = true;
+      if (padP(12) || padP(13)) I.call = true;
+    }
+    var l = Math.hypot(I.mx, I.my); if (l > 1) { I.mx /= l; I.my /= l; }
+    I.cx = 0; I.cy = 0;
+    if (autoplay) cmd = null; else if (l > 0.05) cmd = null; else updateCmd(I, 1 / 60);
+    if (I.cx || I.cy) { I.mx = I.cx; I.my = I.cy; }
+    if (I.aim === null) I.autoAim = true;
+    if (autoplay) botInput(I);
+    return I;
+  }
+
+  // ---------- test autoplay bot ----------
+  function botInput(I) {
+    I.mx = 0; I.my = 0; I.shoot = false; I.klaw = false; I.dash = false; I.waaagh = false; I.call = false; I.mode = false; I.aim = null;
+    var goal = computeChargeGoal();
+    if (cat.st !== 'idle' && cat.z && cat.z.owner === 'ork') goal = { x: cat.z.x, y: cat.z.y };
+    var en = nearestEnemy(boss, marines, 330, true);
+    var near3 = 0; marines.forEach(function (m) { if (!m.dead && Math.hypot(m.x - boss.x, m.y - boss.y) < 300) near3++; });
+    if (boss.hp < boss.maxHp * 0.45) { var g = null, gd = 900; pickups.forEach(function (p) { if (p.kind === 'grub') { var d = Math.hypot(p.x - boss.x, p.y - boss.y); if (d < gd) { gd = d; g = p; } } }); if (g) goal = g; }
+    else if (!en) { pickups.forEach(function (p) { if (p.kind === 'scrap' && Math.hypot(p.x - boss.x, p.y - boss.y) < 260) goal = p; }); }
+    var inZoneGoal = Math.hypot(goal.x - boss.x, goal.y - boss.y) < 70;
+    var wpt = goal;
+    bot.pt = (bot.pt || 0) - 1 / 60;
+    if (!bot.pg || bot.pt <= 0 || Math.hypot(goal.x - bot.pg.x, goal.y - bot.pg.y) > 40) { bot.path = findPath(boss.x, boss.y, goal.x, goal.y); bot.pi = 0; bot.pg = { x: goal.x, y: goal.y }; bot.pt = 0.7; }
+    if (bot.path && bot.path.length) {
+      while (bot.pi < bot.path.length - 1 && Math.hypot(bot.path[bot.pi].x - boss.x, bot.path[bot.pi].y - boss.y) < 40) bot.pi++;
+      wpt = bot.path[bot.pi];
+    }
+    var dx = wpt.x - boss.x, dy = wpt.y - boss.y, dl = Math.hypot(dx, dy) || 1;
+    if (inZoneGoal) { bot.wigA += 0.03; dx = Math.cos(bot.wigA); dy = Math.sin(bot.wigA); dl = 1; }
+    I.mx = dx / dl; I.my = dy / dl;
+    if (en) {
+      var d = Math.hypot(en.x - boss.x, en.y - boss.y) - en.r;
+      I.aim = Math.atan2(en.y - boss.y, en.x - boss.x); I.shoot = true;
+      if (d < 75) I.klaw = true;
+      // retreat slightly from groups when hurt
+      if (boss.hp < boss.maxHp * 0.35 && d < 160) { I.mx = -Math.cos(I.aim); I.my = -Math.sin(I.aim); }
+    }
+    // dodge telegraphs
+    if (!bot.sloppy) marines.forEach(function (m) {
+      if (m.dead) return;
+      var aiming = (m.aim > 0 && Math.abs(angDiff(Math.atan2(boss.y - m.y, boss.x - m.x), m.aimAng)) < 0.25) || (m.leap && m.leap.phase === 'aim' && Math.hypot(m.leap.tx - boss.x, m.leap.ty - boss.y) < 70) || (m.stomp > 0 && Math.hypot(m.x - boss.x, m.y - boss.y) < 140);
+      if (aiming) { var a = Math.atan2(boss.y - m.y, boss.x - m.x) + Math.PI / 2; I.mx = I.mx * 0.3 + Math.cos(a); I.my = I.my * 0.3 + Math.sin(a); if (m.type === 'dev' || m.leap || m.stomp > 0) { if (boss.dashCd <= 0) I.dash = true; } }
+    });
+    if (near3 >= 3 && waaaghCd <= 0 && !bot.sloppy) I.waaagh = true;
+    if (bot.sloppy && I.aim !== null) I.aim += rnd(-0.3, 0.3);
+    var room = DF.cap - capUsed();
+    if (room >= 2 && teef >= 60) { callSel = 3; I.call = true; }
+    else if (room >= 1 && teef >= 15) { callSel = Math.random() < 0.5 ? 1 : 0; I.call = true; }
+    else if (room >= 1 && teef >= 10) { callSel = 0; I.call = true; }
+    if (Math.hypot(boss.x - bot.lx, boss.y - bot.ly) > 30) { bot.lx = boss.x; bot.ly = boss.y; bot.stuckT = 0; }
+    else bot.stuckT += 1 / 60;
+    if (bot.stuckT > 1.5 && !inZoneGoal) { bot.wig = 0.9; bot.stuckT = 0; bot.wigA = Math.atan2(I.my, I.mx) + (Math.random() < 0.5 ? 1.6 : -1.6); }
+    if (bot.wig > 0) { bot.wig -= 1 / 60; I.mx = Math.cos(bot.wigA); I.my = Math.sin(bot.wigA); }
+    var l = Math.hypot(I.mx, I.my); if (l > 1) { I.mx /= l; I.my /= l; }
+    if (I.aim === null) I.autoAim = true;
+  }
+
+  // ---------- actions ----------
+  function spawnPoint() {
+    var best = { x: MISSIONS[missionIdx].camp[0], y: MISSIONS[missionIdx].camp[1] }, bd = Math.hypot(best.x - boss.x, best.y - boss.y);
+    zones.forEach(function (z) { if (z.owner === 'ork') { var d = Math.hypot(z.x - boss.x, z.y - boss.y); if (d < bd) { bd = d; best = z; } } });
+    return best;
+  }
+  function callUnit() {
+    if (state !== 'play' || paused || callCd > 0) return;
+    var type = CALL_ORDER[callSel], T = ORK_T[type];
+    if (teef < T.cost) { floater(boss.x, boss.y - 46, 'Need ' + T.cost + ' teef!', '#ffd36b', 16); return; }
+    if (capUsed() + T.capW > DF.cap) { floater(boss.x, boss.y - 46, 'Mob is full!', '#ffd36b', 16); return; }
+    var sp = spawnPoint(), u = mkOrk(type, sp.x + rnd(-30, 30), sp.y + rnd(-30, 30)); resolve(u);
+    teef -= T.cost; callCd = 0.3; stats.called++;
+    puff(u.x, u.y, 5, '#9be07a'); sfx.call();
+    floater(u.x, u.y - 24, T.name + '!', '#b6ff8f', 15);
+  }
+  function toggleMode() { mode = mode === 'follow' ? 'charge' : 'follow'; floater(boss.x, boss.y - 50, mode === 'follow' ? 'FOLLOW DA BOSS!' : 'CHAAARGE!', '#ffe14d', 20); sfx.click(); }
+  function doWaaagh() {
+    if (waaaghCd > 0 || state !== 'play') return;
+    waaaghT = 6; waaaghCd = 25;
+    orks.forEach(function (o) { if (Math.hypot(o.x - boss.x, o.y - boss.y) < 300) o.waaagh = 6; });
+    showBanner('WAAAGH!!!', 'Boyz go fasta and hit harda!', '#7dff6b', 1.6); addShake(9); sfx.waaagh();
+  }
+  function cycle(d) { callSel = (callSel + d + CALL_ORDER.length) % CALL_ORDER.length; sfx.click(); }
+  function togglePause() { if (state !== 'play') return; paused = !paused; }
+
+  // ---------- update ----------
+  function updBoss(I, dt) {
+    var b = boss; if (b.dead) return;
+    b.klawCd -= dt; b.shootCd -= dt; b.dashCd -= dt; b.inv -= dt; b.hurt -= dt; b.swing -= dt; b.calm += dt;
+    if (b.calm > 6 && b.hp < b.maxHp) b.hp = Math.min(b.maxHp, b.hp + 0.5 * dt);
+    var mv = Math.hypot(I.mx, I.my), wb = waaaghT > 0 ? 1.6 : 1;
+    if (I.faceTo !== undefined) b.face = I.faceTo;
+    else if (I.aim !== null) b.face = I.aim;
+    else if (I.autoAim && (I.shoot || I.klaw)) { var en = nearestEnemy(b, marines, 380, true); if (!en && bunker && bunker.alive && Math.hypot(bunker.x - b.x, bunker.y - b.y) < 420) en = bunker; if (en) b.face = Math.atan2(en.y - b.y, en.x - b.x); else if (mv > 0.2) b.face = Math.atan2(I.my, I.mx); }
+    else if (mv > 0.2) b.face = Math.atan2(I.my, I.mx);
+    if (I.dash && b.dashCd <= 0) { b.dashT = 0.22; b.dashA = mv > 0.2 ? Math.atan2(I.my, I.mx) : b.face; b.dashCd = 1.4; b.bumped = []; sfx.dash(); puff(b.x, b.y + 10, 3, '#d9c7a8'); }
+    if (b.dashT > 0) {
+      b.dashT -= dt; b.x += Math.cos(b.dashA) * 620 * dt; b.y += Math.sin(b.dashA) * 620 * dt;
+      marines.forEach(function (m) { if (!m.dead && b.bumped.indexOf(m) < 0 && Math.hypot(m.x - b.x, m.y - b.y) < m.r + b.r + 4) { b.bumped.push(m); damage(m, 2 * wb); if (m.type !== 'dread') { m.x += Math.cos(b.dashA) * 30; m.y += Math.sin(b.dashA) * 30; resolve(m); } sparks(m.x, m.y, 5); } });
+      if (Math.random() < 0.5) addPart({ kind: 'puff', x: b.x, y: b.y + 14, vx: 0, vy: 0, t: 0, life: 0.35, r: 9, col: '#d9c7a8' });
+    } else if (mv > 0.05) { var sp = 175 * (waaaghT > 0 ? 1.3 : 1); b.x += I.mx * sp * dt; b.y += I.my * sp * dt; b.anim += dt * 12 * mv; }
+    resolve(b);
+    if (I.klaw && b.klawCd <= 0) {
+      b.klawCd = 0.55; b.swing = 0.22; sfx.klaw(); var hit = 0;
+      marines.forEach(function (m) { if (m.dead) return; var d = Math.hypot(m.x - b.x, m.y - b.y); if (d < 72 + m.r && Math.abs(angDiff(Math.atan2(m.y - b.y, m.x - b.x), b.face)) < 1.22) { damage(m, 5 * wb); hit++; if (m.type !== 'dread' && !m.dead) { m.x += Math.cos(b.face) * 24; m.y += Math.sin(b.face) * 24; resolve(m); } sparks(m.x, m.y, 6); } });
+      if (bunker && bunker.alive && Math.hypot(bunker.x - b.x, bunker.y - b.y) < 72 + bunker.r) { damage(bunker, 5 * wb); hit++; sparks(b.x + Math.cos(b.face) * 40, b.y + Math.sin(b.face) * 40, 6); }
+      if (hit) { addShake(3); sfx.hit(); }
+    }
+    if (I.shoot && b.shootCd <= 0 && b.dashT <= 0) {
+      b.shootCd = 0.16; var a = b.face + rnd(-0.07, 0.07);
+      fire(b.x + Math.cos(b.face) * 26, b.y + Math.sin(b.face) * 26 - 4, a, 580, 0.8 * wb, 'ork', 'dakka', 0.6, { big: true });
+      if (Math.random() < 0.5) sfx.shoot();
+    }
+  }
+  function updBullets(dt) {
+    for (var i = bullets.length - 1; i >= 0; i--) {
+      var b = bullets[i], hit = null;
+      b.t += dt; b.x += b.vx * dt; b.y += b.vy * dt;
+      if (b.side === 'ork') {
+        if (bunker && bunker.alive && Math.abs(b.x - bunker.x) < 54 && Math.abs(b.y - bunker.y) < 48) hit = bunker;
+        else for (var j = 0; j < marines.length; j++) { var m = marines[j]; if (!m.dead && !(m.leap && m.leap.phase === 'fly') && Math.abs(m.x - b.x) < m.r + 4 && Math.abs(m.y - b.y) < m.r + 4 && Math.hypot(m.x - b.x, m.y - b.y) < m.r + 4) { hit = m; break; } }
+      } else {
+        if (!boss.dead && Math.hypot(boss.x - b.x, boss.y - b.y) < boss.r + 3) hit = boss;
+        else { for (var k = 0; k < orks.length; k++) { var o = orks[k]; if (!o.dead && Math.abs(o.x - b.x) < o.r + 3 && Math.abs(o.y - b.y) < o.r + 3 && Math.hypot(o.x - b.x, o.y - b.y) < o.r + 3) { hit = o; break; } }
+          if (!hit) { var tl = liveTurrets(); for (var q = 0; q < tl.length; q++) if (Math.hypot(tl[q].x - b.x, tl[q].y - b.y) < tl[q].r + 3) { hit = tl[q]; break; } } }
+      }
+      var dead = false;
+      if (hit) {
+        if (b.splash) { splash(b.x, b.y, b.splash, b.dmg, b.side); puff(b.x, b.y, 4, '#ffcf7a'); addShake(4); }
+        else { damage(hit, b.dmg); sparks(b.x, b.y, 2, b.side === 'ork' ? '#ffe27a' : '#9fd3ff'); }
+        dead = true;
+      } else if (inWall(b.x, b.y) || b.x < 0 || b.y < 0 || b.x > WW || b.y > WH) { sparks(b.x - b.vx * dt, b.y - b.vy * dt, 2, '#ddd'); if (b.splash) { splash(b.x, b.y, b.splash * 0.8, b.dmg * 0.6, b.side); puff(b.x, b.y, 3, '#ffcf7a'); } dead = true; }
+      else if (b.t > b.life) { if (b.splash) { splash(b.x, b.y, b.splash, b.dmg, b.side); puff(b.x, b.y, 4, '#ffcf7a'); } dead = true; }
+      if (dead) bullets.splice(i, 1);
+    }
+  }
+  function updPods(dt) {
+    for (var i = pods.length - 1; i >= 0; i--) {
+      var p = pods[i];
+      if (p.landed) { p.age += dt; if (p.age > 25) pods.splice(i, 1); continue; }
+      p.t -= dt;
+      if (p.t <= 0) {
+        p.landed = true; splash(p.x, p.y, 60, 3 * DF.dmg, 'mar'); puff(p.x, p.y, 10, '#d9c7a8'); addShake(7); sfx.boom();
+        walls.push({ x: p.x - 18, y: p.y - 18, w: 36, h: 36, pod: true });
+        setTimeout(function () {}, 0);
+        var s = mkSquad(p.goalZone ? 'counter' : 'attack', p.goalZone || boss, p.goalZone || null); p.squad = s;
+        p.types.forEach(function (t, k) { var a = k / p.types.length * TAU; var u = mkMarine(t, p.x + Math.cos(a) * 42, p.y + Math.sin(a) * 42, s); resolve(u); });
+        if (p.goalZone) s.goal = { x: p.goalZone.x, y: p.goalZone.y }; else squadGoal(s);
+      }
+    }
+    // pod husks stop blocking when they fade
+    if (walls.some(function (w) { return w.pod; })) walls = walls.filter(function (w) { if (!w.pod) return true; return pods.some(function (p) { return p.landed && Math.abs(p.x - 18 - w.x) < 0.5 && Math.abs(p.y - 18 - w.y) < 0.5; }); });
+  }
+  var RETAKE = 0.16 / 3; // Marines need 3x longer to retake an Ork beacon than Orks need to capture one
+  function updZones(dt) {
+    zones.forEach(function (z) {
+      var o = 0, m = 0;
+      if (!boss.dead && Math.hypot(boss.x - z.x, boss.y - z.y) < z.r) o += 2;
+      orks.forEach(function (u) { if (Math.hypot(u.x - z.x, u.y - z.y) < z.r) o += u.type === 'kan' ? 2 : u.type === 'grot' ? 0.5 : 1; });
+      if (z.fort && z.owner === 'ork' && !z.fort.tur.dead) o += 1;
+      marines.forEach(function (u) { if (!u.leap && Math.hypot(u.x - z.x, u.y - z.y) < z.r) m += u.type === 'dread' ? 3 : 1; });
+      z.oN = o; z.mN = m;
+      z.contested = o > 0 && m > 0; z.pulse += dt;
+      if (z.owner === 'ork') { z.boyT = (z.boyT || 0) + dt; if (z.boyT >= 18 && capUsed() < DF.cap) { z.boyT = 0; var fb = mkOrk(Math.random() < 0.5 ? 'slugga' : 'grot', z.x + rnd(-30, 30), z.y + rnd(-30, 30)); resolve(fb); puff(fb.x, fb.y, 4, '#9be07a'); floater(fb.x, fb.y - 24, 'Free boy!', '#b6ff8f', 14); } } else z.boyT = 0;
+      if (!z.contested) {
+        if (o > 0) z.prog = Math.min(1, z.prog + dt * 0.16 * Math.min(3, Math.sqrt(o)));
+        else if (m > 0) z.prog = Math.max(-1, z.prog - dt * (z.owner === 'ork' ? RETAKE : 0.16) * Math.min(z.owner === 'ork' ? 2 : 3, Math.sqrt(m)));
+        else if (z.owner === 'ork' && z.prog < 1) z.prog = Math.min(1, z.prog + dt * 0.04);
+      }
+      if (z.prog >= 1 && z.owner !== 'ork') {
+        z.owner = 'ork'; stats.caps++; sfx.cap(); puff(z.x, z.y, 8, '#9be07a');
+        showBanner('BEACON ' + z.name + ' IS OURS!', 'A FORT popped up: turret + 2 guards. Defend it!', '#7dff6b');
+        buildFort(z); cat.cd = Math.max(cat.cd, DF.ccd - 8);
+      }
+      else if (z.prog <= -1 && z.owner !== 'mar') { z.owner = 'mar'; }
+      else if (z.owner === 'ork' && z.prog <= 0) { z.owner = 'none'; showBanner('BEACON ' + z.name + ' LOST!', 'Go take it back, boss! (Hold timer just pauses)', '#ff8a6b'); sfx.lost(); }
+      else if (z.owner === 'mar' && z.prog >= 0) z.owner = 'none';
+      if (z.fort && z.owner !== 'ork') collapseFort(z);
+    });
+  }
+  // ---------- v4: Ork forts (scrap walls, Big Shoota turret, garrison boyz) ----------
+  function liveTurrets() { var a = []; for (var i = 0; i < zones.length; i++) { var f = zones[i].fort; if (f && !f.tur.dead) a.push(f.tur); } return a; }
+  function mkGarrison(z, i) {
+    var u = mkOrk(i ? 'shoota' : 'slugga', z.x + (i ? 36 : -36), z.y + 8); u.garrison = z; u.slot = i ? 0.6 : Math.PI + 0.6; resolve(u); puff(u.x, u.y, 4, '#9be07a'); return u;
+  }
+  function buildFort(z) {
+    if (z.fort) return;
+    var f = { age: 0, tur: { x: z.x, y: z.y + 46, r: 17, hp: DF.fort, maxHp: DF.fort, side: 'ork', isTurret: true, dead: false, hurt: 0, aim: Math.PI / 2, cd: 0.6, burst: 0, bt: 0, rt: 0, flash: 0, rebuildT: 0, tgt: null }, gar: [null, null], garT: [0, 0] };
+    z.fort = f;
+    var S = 70, L = 36, T = 14;
+    [-1, 1].forEach(function (sx) { [-1, 1].forEach(function (sy) {
+      var cx = z.x + sx * S, cy = z.y + sy * S;
+      walls.push({ x: sx > 0 ? cx - L : cx, y: cy - T / 2, w: L, h: T, fort: true, z: z });
+      walls.push({ x: cx - T / 2, y: sy > 0 ? cy - L : cy, w: T, h: L, fort: true, z: z });
+    }); });
+    buildGrid();
+    f.gar[0] = mkGarrison(z, 0); f.gar[1] = mkGarrison(z, 1);
+    orks.concat(marines).forEach(function (u) { resolve(u); });
+    puff(z.x, z.y, 14, '#c9b88a'); junk(z.x, z.y, 8); addShake(5); sfx.boom();
+  }
+  function collapseFort(z) {
+    var f = z.fort; if (!f) return;
+    walls = walls.filter(function (w) { return w.z !== z; });
+    z.fort = null; buildGrid();
+    f.gar.forEach(function (u) { if (u && !u.dead) u.garrison = null; });
+    puff(z.x, z.y, 12, '#b5aea3'); junk(z.x, z.y, 10);
+  }
+  function killTurret(t) {
+    t.dead = true; t.hp = 0; t.rebuildT = 40; t.burst = 0;
+    puff(t.x, t.y, 12); junk(t.x, t.y, 8); addShake(6); sfx.boom();
+    floater(t.x, t.y - 30, 'Turret smashed! Rebuildin\'...', '#ffd36b', 15);
+  }
+  function updForts(dt) {
+    zones.forEach(function (z) {
+      var f = z.fort; if (!f || z.owner !== 'ork') return;
+      f.age += dt;
+      for (var i = 0; i < 2; i++) {
+        if (f.gar[i] && f.gar[i].dead) { f.gar[i] = null; f.garT[i] = DF.gt; }
+        if (!f.gar[i]) { f.garT[i] -= dt; if (f.garT[i] <= 0) { f.gar[i] = mkGarrison(z, i); floater(z.x, z.y - 70, 'Fresh boy!', '#b6ff8f', 14); } }
+      }
+      var t = f.tur; t.hurt -= dt; t.flash -= dt;
+      if (t.dead) {
+        var near = false; marines.forEach(function (m) { if (!m.dead && Math.hypot(m.x - z.x, m.y - z.y) < 280) near = true; });
+        if (!near) { t.rebuildT -= dt * (!boss.dead && Math.hypot(boss.x - z.x, boss.y - z.y) < 140 ? 3 : 1); }
+        if (t.rebuildT <= 0) { t.dead = false; t.hp = t.maxHp; puff(t.x, t.y, 8, '#c9b88a'); floater(t.x, t.y - 30, 'Turret rebuilt!', '#b6ff8f', 15); sfx.cap(); }
+        return;
+      }
+      t.cd -= dt; t.rt -= dt;
+      if (t.rt <= 0) { t.rt = 0.25; t.tgt = nearestEnemy(t, marines, 340, true); }
+      var tg = t.tgt; if (tg && tg.dead) tg = t.tgt = null;
+      if (tg) {
+        var want = Math.atan2(tg.y - t.y, tg.x - t.x); t.aim += clamp(angDiff(want, t.aim), -7 * dt, 7 * dt);
+        if (t.burst <= 0 && t.cd <= 0 && Math.abs(angDiff(want, t.aim)) < 0.25) { t.burst = 5; t.bt = 0; }
+      }
+      if (t.burst > 0) {
+        t.bt -= dt;
+        if (t.bt <= 0) {
+          t.burst--; t.bt = 0.1; t.flash = 0.06;
+          fire(t.x + Math.cos(t.aim) * 26, t.y + Math.sin(t.aim) * 26, t.aim + rnd(-0.07, 0.07), 560, 0.8, 'ork', 'dakka', 0.65);
+          if (Math.random() < 0.5) sfx.shoot();
+          if (t.burst <= 0) t.cd = 1.0;
+        }
+      }
+    });
+  }
+  // ---------- v4: telegraphed counterattacks (one beacon at a time, with a cooldown) ----------
+  function counterEta() {
+    if (cat.st === 'idle' || !cat.z) return 0;
+    var from = cat.st === 'pod' && cat.pod ? cat.pod : null, eta = 0;
+    if (from) eta += Math.max(0, cat.pod.t);
+    if (cat.squad) { var c = { x: 0, y: 0 }, n = 0; cat.squad.units.forEach(function (u) { if (!u.dead) { c.x += u.x; c.y += u.y; n++; } }); if (n) { from = { x: c.x / n, y: c.y / n }; } }
+    if (from) eta += Math.max(0, Math.hypot(from.x - cat.z.x, from.y - cat.z.y) - 90) / 70;
+    return Math.round(eta);
+  }
+  function updCounter(dt) {
+    cat.cd -= dt;
+    if (cat.st === 'idle') {
+      if (cat.cd > 0) return;
+      var held = heldZones(); if (!held.length) return;
+      var far = held.filter(function (z) { return Math.hypot(z.x - boss.x, z.y - boss.y) > 500; });
+      var z = pick(far.length ? far : held);
+      var pod = spawnSquad(z, true);
+      if (!pod) { cat.cd = 5; return; }
+      cat.st = 'pod'; cat.z = z; cat.pod = pod; cat.squad = null; cat.t = 0;
+      showBanner('MARINES ATTACKIN\' BEACON ' + z.name + '!', 'Drop pod comin\' from da edge - get there in ~' + counterEta() + ' seconds!', '#ff6b4a', 3.4);
+      sfx.lost();
+    } else {
+      cat.t += dt;
+      if (cat.st === 'pod' && cat.pod.landed && cat.pod.squad) { cat.st = 'march'; cat.squad = cat.pod.squad; }
+      var done = false;
+      if (cat.z.owner !== 'ork') done = true;
+      else if (cat.st === 'march' && !cat.squad.units.some(function (u) { return !u.dead; })) {
+        done = true; cat.beaten++; teef += 10; showBanner('COUNTERATTACK BEATEN!', '+10 teef! Beacon ' + cat.z.name + ' holds!', '#7dff6b', 2.4); sfx.win();
+      }
+      if (cat.t > 150) done = true;
+      if (done) { cat.st = 'idle'; cat.cd = DF.ccd; cat.z = null; cat.pod = null; cat.squad = null; }
+    }
+  }
+  function updPickups(dt) {
+    for (var i = pickups.length - 1; i >= 0; i--) {
+      var p = pickups[i]; p.t += dt;
+      if (p.t > p.life) { pickups.splice(i, 1); continue; }
+      var d = Math.hypot(boss.x - p.x, boss.y - p.y);
+      if (p.kind === 'teef') {
+        if (d < 100 && p.t > 0.25) { p.x += (boss.x - p.x) / d * 420 * dt; p.y += (boss.y - p.y) / d * 420 * dt; }
+        if (d < boss.r + 10) { teef += p.v; sfx.teef(); floater(boss.x + rnd(-10, 10), boss.y - 34, '+' + p.v + ' teef', '#fff4a8', 14); pickups.splice(i, 1); }
+      } else if (p.kind === 'scrap') {
+        if (d < boss.r + 22) { teef += p.v; sfx.teef(); junk(p.x, p.y, 5); floater(p.x, p.y - 20, '+' + p.v + ' teef!', '#fff4a8', 18); pickups.splice(i, 1); }
+      } else if (p.kind === 'grub') {
+        if (d < boss.r + 18 && boss.hp < boss.maxHp) { boss.hp = Math.min(boss.maxHp, boss.hp + p.v); sfx.heal(); floater(p.x, p.y - 20, '+' + p.v + ' HP  Yum!', '#9bff8a', 18); pickups.splice(i, 1); }
+      }
+    }
+  }
+  var holdT = 0, holdPaused = false;
+  function allDone() {
+    for (var i = 0; i < zones.length; i++) if (zones[i].owner !== 'ork') return false;
+    if (bunker && bunker.alive) return false;
+    if (dread && !dread.dead) return false;
+    return true;
+  }
+  function checkWin(dt) {
+    var need = MISSIONS[missionIdx].hold || 0;
+    if (!allDone()) { if (holdT > 0 && !holdPaused) { holdPaused = true; floater(boss.x, boss.y - 60, 'Hold paused! Take it back!', '#ff9a7a', 18); } return false; }
+    holdPaused = false;
+    if (holdT === 0 && need > 0) { showBanner('HOLD DA BEACONS!', 'Keep \'em for ' + need + ' seconds - Marines are comin\'!', '#ffe14d', 2.6); spawnSquad(null, true); cat.cd = Math.min(cat.cd, 8); }
+    holdT += dt;
+    return holdT >= need;
+  }
+  var lastI = null;
+  function update(dt) {
+    now += dt; sndCount = 0;
+    readPad();
+    if (pad.note > 0) pad.note -= dt;
+    if (banner) { banner.t += dt; if (banner.t > banner.dur) banner = null; }
+    // menu keys
+    if (state !== 'play') {
+      if (state === 'over') overT += dt;
+      var go = kp.Enter || kp.Space || padP(0);
+      if (state === 'title') {
+        if (titleMode === 'confirm') { if (kp.Escape || padP(1)) titleMode = null; }
+        else if (titleMode === 'code') { if (kp.Escape || padP(1)) titleMode = null; else if (kp.Enter) submitCode(codeTyped); }
+        else {
+          if (kp.ArrowLeft || padP(14)) cycleDiff(-1); if (kp.ArrowRight || padP(15)) cycleDiff(1);
+          var sv0 = loadSave();
+          if (go) { if (hasProgress(sv0)) continueGame(); else startGame(0); }
+          if (padP(3) && hasProgress(sv0)) continueGame();
+        }
+      }
+      else if (state === 'mission' && go) startMission(missionIdx + 1);
+      else if (state === 'over' && go && overT > 0.6) startMission(missionIdx);
+      else if (state === 'victory' && go) state = 'title';
+      if (kp.KeyM || padP(8)) muted = !muted;
+      updFx(dt); kp = {}; return;
+    }
+    if (kp.KeyP || kp.Escape || padP(9)) togglePause();
+    if (kp.KeyM || padP(8)) muted = !muted;
+    if (paused) { kp = {}; return; }
+    elapsed += dt; missionTime += dt;
+    var I = gather(); lastI = I;
+    if (I.mode) toggleMode(); if (I.prev) cycle(-1); if (I.next) cycle(1); if (I.call) callUnit(); if (I.waaagh) doWaaagh();
+    callCd -= dt; waaaghCd -= dt; if (waaaghT > 0) waaaghT -= dt;
+    foes = orks.filter(function (o) { return !o.dead; }); if (!boss.dead) foes.push(boss); liveTurrets().forEach(function (t) { foes.push(t); });
+    chargeGoal = computeChargeGoal();
+    updBoss(I, dt);
+    for (var i = 0; i < orks.length; i++) updOrk(orks[i], dt, i);
+    for (var j = 0; j < marines.length; j++) if (!marines[j].dead) updMar(marines[j], dt);
+    separate(orks.concat(marines, boss.dead ? [] : [boss]), dt);
+    updBunker(dt); updBullets(dt); updPods(dt); updZones(dt); updPickups(dt);
+    orks = orks.filter(function (o) { return !o.dead; }); marines = marines.filter(function (m) { return !m.dead; });
+    squads = squads.filter(function (s) { s.units = s.units.filter(function (u) { return !u.dead; }); return s.units.length > 0; });
+    squads.forEach(function (s) { s.rt -= dt; if (s.rt <= 0) { s.rt = 2.5; squadGoal(s); } });
+    // director
+    spawnT -= dt;
+    if (spawnT <= 0) { spawnT = MISSIONS[missionIdx].spawnEvery * DF.spawn * 0.72 * Math.max(0.6, 1 - elapsed / 700); spawnSquad(null); }
+    updForts(dt); updCounter(dt);
+    incomeT += dt; if (incomeT >= DF.income) { incomeT = 0; var n = zones.filter(function (z) { return z.owner === 'ork'; }).length; if (n) { teef += n; } }
+    grubT -= dt; if (grubT <= 0) { grubT = 38; if (pickups.filter(function (p) { return p.kind === 'grub'; }).length < 4) { var gp = freeSpot(Math.random, 300, [[boss.x, boss.y]]); pickups.push({ kind: 'grub', x: gp.x, y: gp.y, v: 8, t: 0, life: 1e9 }); } }
+    hintT += dt;
+    if (!boss.dead && checkWin(dt)) {
+      recordWin();
+      if (missionIdx >= MISSIONS.length - 1) { state = 'victory'; sfx.win(); }
+      else { state = 'mission'; sfx.win(); }
+    }
+    // camera
+    var tx = clamp(boss.x - W / 2, 0, WW - W), ty = clamp(boss.y - H / 2, 0, WH - H);
+    cam.x += (tx - cam.x) * Math.min(1, dt * 8); cam.y += (ty - cam.y) * Math.min(1, dt * 8);
+    updFx(dt);
+    kp = {};
+  }
+  function updFx(dt) {
+    shake = Math.max(0, shake - dt * 30);
+    if (!parts) return;
+    for (var i = parts.length - 1; i >= 0; i--) { var p = parts[i]; p.t += dt; if (p.t > p.life) { parts.splice(i, 1); continue; } p.x += p.vx * dt; p.y += p.vy * dt; if (p.kind === 'gear' || p.kind === 'bolt') { p.vy += 380 * dt; p.rot += p.vr * dt; } else { p.vx *= 0.94; p.vy *= 0.94; } }
+    for (var j = floaters.length - 1; j >= 0; j--) { floaters[j].t += dt; floaters[j].y -= 30 * dt; if (floaters[j].t > 1.2) floaters.splice(j, 1); }
+  }
+  function cycleDiff(d) { var ks = ['easy', 'normal', 'hard'], i = ks.indexOf(diffKey); setDiff(ks[(i + d + 3) % 3]); }
+  function setDiff(k) { diffKey = k; DF = DIFFS[k]; sfx.click(); }
+  function startGame(m) { initAudio(); titleMode = null; startMission(m || 0); }
+  function continueGame() { var s = loadSave(); if (!s) return startGame(0); if (DIFFS[s.diff]) setDiff(s.diff); var m = s.done[3] ? 3 : Math.min(3, s.unlocked - 1); startGame(m); }
+
+  // ---------- drawing: units ----------
+  function shadow(r) { ell(0, r * 0.85, r * 1.05, r * 0.4, 'rgba(40,25,10,0.3)'); }
+  function drawBoy(u) {
+    var T = u.type, bob = Math.sin(u.anim) * 1.6, flip = Math.cos(u.face) < 0 ? -1 : 1, la = flip === 1 ? u.face : Math.PI - u.face;
+    ctx.save(); ctx.translate(u.x, u.y);
+    if (u.waaagh > 0) circ(0, 0, u.r + 8 + Math.sin(now * 12) * 2, 'rgba(120,255,90,0.22)');
+    shadow(u.r); ctx.scale(flip, 1);
+    if (T === 'kan') {
+      var st = Math.sin(u.anim) * 4;
+      line(-8, 4, -10, 20 + st, '#4a4a4a', 5); line(8, 4, 10, 20 - st, '#4a4a4a', 5);
+      ell(-10, 21 + st, 6, 3, '#333'); ell(10, 21 - st, 6, 3, '#333');
+      rr(-17, -26, 34, 32, 6, '#a5622e', '#5a3010', 2.5);
+      line(-17, -14, 17, -14, '#7a4420', 2); for (var i = -12; i <= 12; i += 8) circ(i, -22, 1.6, '#d9b38a');
+      rr(-8, -12, 16, 10, 2, '#222'); circ(0, -7, 4, '#9cc24a'); circ(2, -8, 1.2, '#fff');
+      ctx.save(); ctx.translate(14, -8); ctx.rotate(la); rr(0, -4, 22, 8, 2, '#555'); line(22, 0, 30, -6, '#888', 4); line(22, 0, 30, 6, '#888', 4); ctx.restore();
+      ctx.save(); ctx.translate(-14, -6); rr(-10, -4, 12, 8, 2, '#444'); ctx.restore();
+      if (u.hurt > 0) rr(-17, -26, 34, 32, 6, 'rgba(255,255,255,0.5)');
+      ctx.restore(); return;
+    }
+    var grot = T === 'grot', s = grot ? 0.75 : 1;
+    ctx.scale(s, s);
+    var st2 = Math.sin(u.anim) * 3;
+    line(-4, 8, -5, 16 + st2, '#3a2a1a', 4); line(4, 8, 5, 16 - st2, '#3a2a1a', 4);
+    rr(-9, -4 + bob, 18, 15, 5, grot ? '#8a6a40' : '#6b4a2b', '#2e1d0d', 1.5);
+    if (!grot) { line(-6, -2 + bob, 6, 8 + bob, '#2e1d0d', 2); }
+    var hc = grot ? '#9cc24a' : '#4f9e30', hd = grot ? '#7aa034' : '#3d7d24';
+    if (grot) { poly([[-6, -14 + bob], [-17, -20 + bob], [-7, -8 + bob]], hc, hd, 1); poly([[5, -14 + bob], [15, -21 + bob], [8, -8 + bob]], hc, hd, 1); }
+    circ(0, -11 + bob, 10, hc, hd, 1.5);
+    rr(-6, -8 + bob, 16, 8, 3, hd);
+    poly([[1, -8 + bob], [3, -13 + bob], [5, -8 + bob]], '#fffbe8'); poly([[7, -8 + bob], [9, -12 + bob], [10, -8 + bob]], '#fffbe8');
+    circ(4, -14 + bob, 2.6, '#fff'); circ(5, -14 + bob, 1.3, '#d22');
+    line(1, -18 + bob, 7, -16 + bob, '#1d3d10', 2);
+    if (grot) poly([[8, -13 + bob], [16, -10 + bob], [8, -9 + bob]], hc, hd, 1);
+    ctx.save(); ctx.translate(6, 2 + bob);
+    if (T === 'shoota') { ctx.rotate(la); rr(0, -4, 22, 8, 2, '#4a4a4a', '#222', 1); rr(6, 4, 5, 6, 1, '#8a6a2a'); rr(18, -3, 6, 6, 1, '#222'); }
+    else { var sw = u.lunge > 0 ? -0.8 : 0.4; ctx.rotate(la * 0.4 + sw); line(0, 0, 10, -2, '#4f9e30', 4); rr(8, -12, 6, 14, 1, '#9aa0a6', '#555', 1); rr(8, 0, 6, 5, 1, '#5a3a18'); }
+    ctx.restore();
+    if (u.hurt > 0) circ(0, -2, 13, 'rgba(255,255,255,0.5)');
+    ctx.restore();
+  }
+  function drawWarboss() {
+    var b = boss; if (b.dead) return;
+    var flip = Math.cos(b.face) < 0 ? -1 : 1, la = flip === 1 ? b.face : Math.PI - b.face, bob = Math.sin(b.anim) * 2;
+    ctx.save(); ctx.translate(b.x, b.y);
+    if (waaaghT > 0) circ(0, 0, 40 + Math.sin(now * 14) * 4, 'rgba(120,255,90,0.25)');
+    if (b.dashT > 0) circ(0, 0, 30, 'rgba(255,255,255,0.25)');
+    ell(0, 20, 26, 9, 'rgba(40,25,10,0.32)');
+    ctx.scale(flip, 1);
+    // banner pole
+    line(-14, -10, -18, -62, '#5a3a18', 3);
+    poly([[-18, -62], [-40, -58], [-38, -44], [-17, -46]], '#111');
+    ctx.fillStyle = '#fff'; ctx.fillRect(-33, -58, 5, 6); ctx.fillRect(-23, -58, 5, 6); ctx.fillRect(-38, -52, 5, 6); ctx.fillRect(-28, -52, 5, 6);
+    var st = Math.sin(b.anim) * 4;
+    line(-7, 12, -8, 24 + st, '#2a1a0a', 7); line(7, 12, 8, 24 - st, '#2a1a0a', 7);
+    rr(-16, -8 + bob, 32, 24, 8, '#5a3520', '#24140a', 2);
+    rr(-16, 6 + bob, 32, 5, 2, '#8a6a2a');
+    poly([[-18, -8 + bob], [-24, -16 + bob], [-10, -12 + bob]], '#888', '#444', 1.5); poly([[18, -8 + bob], [24, -16 + bob], [10, -12 + bob]], '#888', '#444', 1.5);
+    circ(0, -18 + bob, 16, '#4f9e30', '#2e6a1a', 2);
+    rr(-10, -14 + bob, 26, 12, 4, '#3d7d24');
+    poly([[2, -14 + bob], [5, -22 + bob], [8, -14 + bob]], '#fffbe8'); poly([[11, -14 + bob], [14, -21 + bob], [16, -14 + bob]], '#fffbe8');
+    circ(7, -23 + bob, 3.5, '#fff'); circ(8, -23 + bob, 1.8, '#e22');
+    line(1, -29 + bob, 12, -26 + bob, '#1d3d10', 3);
+    // iron helmet with horns
+    ctx.beginPath(); ctx.arc(0, -24 + bob, 15, Math.PI * 1.05, Math.PI * 1.95); ctx.closePath(); ctx.fillStyle = '#7d7f86'; ctx.fill(); ctx.strokeStyle = '#3a3b40'; ctx.lineWidth = 2; ctx.stroke();
+    poly([[-12, -32 + bob], [-22, -48 + bob], [-7, -36 + bob]], '#e8e0c8', '#6a604a', 1.5); poly([[12, -32 + bob], [22, -48 + bob], [7, -36 + bob]], '#e8e0c8', '#6a604a', 1.5);
+    circ(-6, -32 + bob, 1.5, '#3a3b40'); circ(6, -32 + bob, 1.5, '#3a3b40');
+    // shoota (back arm)
+    ctx.save(); ctx.translate(-8, 0 + bob); ctx.rotate(la); rr(0, -5, 30, 10, 2, '#444', '#111', 1.5); rr(24, -4, 8, 8, 1, '#222'); rr(6, 5, 6, 7, 1, '#8a6a2a'); ctx.restore();
+    // power klaw (front arm)
+    var ext = b.swing > 0 ? 18 : 0;
+    ctx.save(); ctx.translate(12, 2 + bob); ctx.rotate(la);
+    line(0, 0, 10 + ext, 0, '#4f9e30', 8);
+    rr(8 + ext, -10, 16, 20, 4, '#e3b51e', '#5a4300', 2);
+    line(12 + ext, -9, 18 + ext, 9, '#222', 3); line(18 + ext, -9, 24 + ext, 3, '#222', 3);
+    var open = b.swing > 0 ? 0.15 : 0.55;
+    ctx.save(); ctx.translate(24 + ext, -5); ctx.rotate(-open); poly([[0, -3], [16, -2], [20, 4], [0, 3]], '#9aa0a6', '#333', 1.5); ctx.restore();
+    ctx.save(); ctx.translate(24 + ext, 5); ctx.rotate(open); poly([[0, -3], [16, 2], [20, -4], [0, 3]], '#9aa0a6', '#333', 1.5); ctx.restore();
+    ctx.restore();
+    if (b.hurt > 0) circ(0, -8, 26, 'rgba(255,80,60,0.35)');
+    ctx.restore();
+    if (b.swing > 0) { ctx.beginPath(); ctx.arc(b.x, b.y, 76, b.face - 1.2, b.face + 1.2); ctx.strokeStyle = 'rgba(255,240,150,' + (b.swing / 0.22 * 0.8) + ')'; ctx.lineWidth = 8; ctx.stroke(); }
+  }
+  function drawMarine(u) {
+    var T = u.type;
+    if (T === 'dread') return drawDread(u);
+    var flip = Math.cos(u.face) < 0 ? -1 : 1, la = flip === 1 ? u.face : Math.PI - u.face, bob = Math.sin(u.anim) * 1.2, hop = u.hop || 0;
+    var col = T === 'scout' ? '#7d8c99' : T === 'dev' ? '#2c4e98' : '#3a66c4', dk = T === 'scout' ? '#4d5862' : '#1d3570';
+    ctx.save(); ctx.translate(u.x, u.y);
+    ell(0, u.r * 0.85, u.r * (hop ? 0.7 : 1.05), u.r * 0.38, 'rgba(40,25,10,0.3)');
+    ctx.translate(0, -hop); ctx.scale(flip, 1);
+    if (T === 'assault') { rr(-15, -8 + bob, 8, 16, 3, '#b33a2a', '#5a1a10', 1.5); if (hop) { poly([[-14, 8], [-11, 22 + Math.random() * 8], [-8, 8]], '#ffb03a'); } }
+    else if (T !== 'scout') rr(-14, -6 + bob, 6, 14, 2, dk);
+    var st = Math.sin(u.anim) * 3;
+    rr(-7, 7, 6, 10 + st, 2, dk); rr(1, 7, 6, 10 - st, 2, dk);
+    rr(-10, -6 + bob, 20, 16, 5, col, dk, 1.5);
+    rr(-5, 0 + bob, 10, 3, 1, '#e3c34a');
+    var pr = T === 'scout' ? 5 : 7;
+    circ(-9, -4 + bob, pr, col, dk, 1.5); circ(9, -4 + bob, pr, col, dk, 1.5);
+    if (T !== 'scout') { ctx.beginPath(); ctx.arc(9, -4 + bob, pr, Math.PI, TAU); ctx.strokeStyle = '#e3c34a'; ctx.lineWidth = 1.5; ctx.stroke(); }
+    if (T === 'scout') { circ(0, -12 + bob, 8, '#f0c8a0', '#8a6a4a', 1); ctx.beginPath(); ctx.arc(0, -13 + bob, 8.5, Math.PI, TAU); ctx.fillStyle = '#4d5862'; ctx.fill(); circ(3, -12 + bob, 1.4, '#222'); }
+    else { circ(0, -12 + bob, 8, col, dk, 1.5); rr(1, -15 + bob, 8, 4, 1, '#7dff6b'); rr(2, -9 + bob, 5, 3, 1, dk); }
+    ctx.save(); ctx.translate(4, 2 + bob); ctx.rotate(la);
+    if (T === 'assault') { rr(0, -2, 22, 5, 1, '#9aa0a6', '#444', 1); for (var i = 3; i < 22; i += 4) line(i, -2, i + 2, -5, '#444', 1.5); rr(-3, -3, 5, 7, 1, '#333'); }
+    else if (T === 'dev') { rr(-4, -5, 30, 10, 2, '#2a2a2a', '#000', 1); rr(24, -3, 8, 6, 1, '#555'); rr(2, 4, 10, 6, 1, '#6a5a2a'); }
+    else { rr(0, -3, 20, 7, 1, '#222', '#000', 1); rr(4, 3, 4, 5, 1, '#333'); }
+    ctx.restore();
+    if (u.hurt > 0) circ(0, -2, 13, 'rgba(255,255,255,0.55)');
+    ctx.restore();
+  }
+  function drawDread(u) {
+    var flip = Math.cos(u.face) < 0 ? -1 : 1, la = flip === 1 ? u.aimAng || u.face : Math.PI - (u.aimAng || u.face), st = Math.sin(u.anim * 0.6) * 5;
+    ctx.save(); ctx.translate(u.x, u.y);
+    ell(0, 30, 40, 13, 'rgba(40,25,10,0.35)');
+    if (u.stomp > 0) { var k = 1 - u.stomp / 0.85; circ(0, 0, 110, 'rgba(255,60,40,' + (0.1 + k * 0.2) + ')', 'rgba(255,60,40,0.9)', 3); }
+    ctx.scale(flip, 1);
+    rr(-22, 8, 12, 22 + st, 3, '#1d3570'); rr(10, 8, 12, 22 - st, 3, '#1d3570');
+    rr(-28, -34, 56, 46, 10, '#3a66c4', '#1d3570', 3);
+    rr(-16, -26, 32, 26, 4, '#2c3e66', '#e3c34a', 2);
+    circ(-6, -14, 3, '#7dff6b'); circ(6, -14, 3, '#7dff6b');
+    rr(-28, 4, 56, 6, 2, '#e3c34a');
+    ctx.save(); ctx.translate(26, -14); ctx.rotate(la); rr(0, -9, 40, 18, 4, '#2a2a2a', '#000', 2); for (var i = -6; i <= 6; i += 4) line(38, i, 50, i, '#555', 3); ctx.restore();
+    ctx.save(); ctx.translate(-26, -10); rr(-16, -8, 18, 22, 5, '#3a66c4', '#1d3570', 2); circ(-14, 14, 9, '#9aa0a6', '#444', 2); ctx.restore();
+    if (u.hurt > 0) rr(-28, -34, 56, 46, 10, 'rgba(255,255,255,0.45)');
+    ctx.restore();
+  }
+  function drawTelegraph(u) {
+    if (u.aim > 0) {
+      var len = u.type === 'dev' ? 420 : u.type === 'scout' ? 340 : 280, k = u.type === 'dev' ? 1 - u.aim / 1.1 : 1 - u.aim / 0.6;
+      ctx.save(); ctx.globalAlpha = 0.35 + k * 0.5;
+      if (u.type === 'dev') { line(u.x, u.y, u.x + Math.cos(u.aimAng) * len, u.y + Math.sin(u.aimAng) * len, 'rgba(255,60,40,0.9)', 2 + k * 6); }
+      else { ctx.setLineDash([8, 8]); line(u.x, u.y, u.x + Math.cos(u.aimAng) * len, u.y + Math.sin(u.aimAng) * len, 'rgba(255,70,50,0.9)', 2); ctx.setLineDash([]); }
+      ctx.restore();
+    }
+    if (u.leap && u.leap.phase === 'aim') { var k2 = 1 - u.leap.t / 0.75; circ(u.leap.tx, u.leap.ty, 55, 'rgba(255,60,40,' + (0.08 + k2 * 0.22) + ')', 'rgba(255,60,40,0.9)', 2); circ(u.leap.tx, u.leap.ty, 55 * k2, null, 'rgba(255,200,60,0.9)', 2); }
+    if (u.type === 'dread' && u.sweep > 0) {
+      ctx.beginPath(); ctx.moveTo(u.x, u.y); ctx.arc(u.x, u.y, 380, u.aimAng - 0.3, u.aimAng + 0.3); ctx.closePath();
+      ctx.fillStyle = 'rgba(255,60,40,' + (0.1 + (1 - u.sweep) * 0.25) + ')'; ctx.fill();
+    }
+  }
+  function drawBunker() {
+    var B = bunker; if (!B) return;
+    ctx.save(); ctx.translate(B.x, B.y);
+    if (!B.alive) { rr(-50, -30, 100, 70, 8, '#5a5650'); for (var i = 0; i < 6; i++) rr(-44 + i * 15, -36 + (i % 2) * 10, 14, 12, 3, '#77736b'); ctx.restore(); return; }
+    rr(-52, -40, 104, 92, 8, 'rgba(40,25,10,0.3)');
+    rr(-52, -46, 104, 92, 8, '#6f7f96', '#34405a', 3);
+    for (var k = 0; k < 5; k++) rr(-50 + k * 21, -56, 14, 12, 2, '#6f7f96', '#34405a', 2);
+    rr(-62, -14, 14, 32, 3, '#222', '#000', 2);
+    rr(-40, -32, 80, 10, 2, '#3a66c4'); rr(-12, -34, 24, 14, 3, '#e3c34a');
+    for (var j = -1; j <= 1; j++) rr(-30 + (j + 1) * 22, 10, 16, 6, 2, '#222');
+    circ(10, 0, 16, '#4d5a70', '#222', 2);
+    ctx.save(); ctx.translate(10, 0); ctx.rotate(B.aimAng || Math.PI); rr(0, -5, 34, 10, 2, '#2a2a2a'); ctx.restore();
+    if (B.hurt > 0) rr(-52, -46, 104, 92, 8, 'rgba(255,255,255,0.4)');
+    ctx.restore();
+    if (B.aim > 0) { var a = B.aimAng, k2 = 1 - B.aim / 0.9; line(B.x + 10, B.y, B.x + Math.cos(a) * 440, B.y + Math.sin(a) * 440, 'rgba(255,60,40,' + (0.3 + k2 * 0.6) + ')', 2 + k2 * 5); }
+    hpBar(B.x, B.y - 70, 100, B.hp / B.maxHp, '#5aa0ff');
+  }
+  function hpBar(x, y, w, f, col) { rr(x - w / 2 - 1, y - 1, w + 2, 7, 3, 'rgba(0,0,0,0.6)'); rr(x - w / 2, y, Math.max(0, w * f), 5, 2, col); }
+  function drawCamp() {
+    var c = MISSIONS[missionIdx].camp;
+    ctx.save(); ctx.translate(c[0], c[1] - 70);
+    ell(0, 30, 60, 18, 'rgba(40,25,10,0.3)');
+    poly([[-50, 30], [-44, -12], [0, -36], [44, -12], [50, 30]], '#8a5a30', '#4a2a10', 3);
+    for (var i = -40; i < 44; i += 16) line(i, -8 + Math.abs(i) * 0.35, i + 4, 28, 'rgba(60,30,10,0.5)', 2);
+    rr(-12, 4, 24, 26, 4, '#2a1a0a');
+    poly([[-46, -10], [-20, -24], [-16, -14], [-42, 0]], '#a5622e', '#5a3010', 2);
+    line(30, -20, 30, -70, '#5a3a18', 4); poly([[30, -70], [64, -64], [58, -50], [30, -50]], '#c22', '#611', 2);
+    poly([[40, -64], [52, -60], [44, -54]], '#fff');
+    ctx.restore();
+  }
+  function drawZone(z) {
+    var col = z.owner === 'ork' ? '#5fdc3a' : z.owner === 'mar' ? '#4a86ff' : '#d0d0d0';
+    ctx.save();
+    circ(z.x, z.y, z.r, col === '#5fdc3a' ? 'rgba(95,220,58,0.12)' : col === '#4a86ff' ? 'rgba(74,134,255,0.12)' : 'rgba(220,220,220,0.12)');
+    ctx.setLineDash([10, 8]); ctx.lineDashOffset = -z.pulse * 20; circ(z.x, z.y, z.r, null, col, 3); ctx.setLineDash([]);
+    var p = (z.prog + 1) / 2;
+    ctx.beginPath(); ctx.arc(z.x, z.y, z.r + 7, -Math.PI / 2, -Math.PI / 2 + TAU * p); ctx.strokeStyle = '#5fdc3a'; ctx.lineWidth = 5; ctx.stroke();
+    ctx.beginPath(); ctx.arc(z.x, z.y, z.r + 7, -Math.PI / 2 + TAU * p, Math.PI * 1.5); ctx.strokeStyle = '#4a86ff'; ctx.lineWidth = 5; ctx.stroke();
+    rr(z.x - 12, z.y - 6, 24, 16, 4, '#555', '#222', 2);
+    line(z.x, z.y - 4, z.x, z.y - 50, '#666', 4);
+    circ(z.x, z.y - 54, 8 + Math.sin(z.pulse * 5) * 1.5, col, '#222', 2);
+    if (z.owner === 'ork') poly([[z.x, z.y - 46], [z.x + 26, z.y - 42], [z.x + 20, z.y - 32], [z.x, z.y - 34]], '#c22');
+    text(z.name, z.x, z.y + 2, 13, '#fff', 'center', '#000');
+    // capture bar (always visible): green = Ork, blue = Marine
+    var bw = 84, bx = z.x - bw / 2, by = z.y - z.r - 26, pp = (z.prog + 1) / 2;
+    rr(bx - 2, by - 2, bw + 4, 12, 4, 'rgba(0,0,0,0.65)');
+    rr(bx, by, bw, 8, 3, '#2d5fc9'); if (pp > 0.01) rr(bx, by, bw * pp, 8, 3, '#5fdc3a');
+    if (z.owner === 'ork') line(bx + bw * 0.5, by - 1, bx + bw * 0.5, by + 9, 'rgba(255,255,255,0.6)', 1.5);
+    if (z.contested) text('FIGHT!', z.x, by - 14, 14, '#ffe14d', 'center', '#000');
+    else if (z.owner === 'ork' && z.mN > 0) text('MARINES RETAKIN\'!', z.x, by - 14, 13, Math.sin(now * 12) > 0 ? '#ff6b4a' : '#ffd0c0', 'center', '#000');
+    ctx.restore();
+  }
+  function drawFort(z) {
+    var f = z.fort; if (!f) return;
+    var k = Math.min(1, f.age / 0.7), sc = 0.3 + 0.7 * (1 - (1 - k) * (1 - k));
+    ctx.save(); ctx.globalAlpha = Math.min(1, k * 1.5); ctx.translate(z.x, z.y); ctx.scale(sc, sc); ctx.translate(-z.x, -z.y);
+    walls.forEach(function (w) {
+      if (w.z !== z) return;
+      ell(w.x + w.w / 2 + 3, w.y + w.h / 2 + 5, w.w / 2 + 4, w.h / 2 + 3, 'rgba(30,18,6,0.3)');
+      rr(w.x, w.y, w.w, w.h, 3, '#8d6b47', '#3a2614', 2);
+      if (w.w > w.h) { line(w.x + 3, w.y + w.h / 2, w.x + w.w - 3, w.y + w.h / 2, '#6f5233', 2); for (var i = 0; i < 3; i++) circ(w.x + 6 + i * (w.w - 12) / 2, w.y + 4, 1.6, '#cfc9bf'); }
+      else { line(w.x + w.w / 2, w.y + 3, w.x + w.w / 2, w.y + w.h - 3, '#6f5233', 2); for (var j = 0; j < 3; j++) circ(w.x + 4, w.y + 6 + j * (w.h - 12) / 2, 1.6, '#cfc9bf'); }
+    });
+    // red Ork banner pole
+    var fx = z.x - 66, fy = z.y - 66;
+    line(fx, fy + 12, fx, fy - 26, '#4a3a2a', 3); poly([[fx, fy - 26], [fx + 22, fy - 20 + Math.sin(now * 6) * 2], [fx, fy - 12]], '#c22', '#611', 1.5); circ(fx + 8, fy - 19, 2.5, '#fff');
+    // Big Shoota turret
+    var t = f.tur;
+    ell(t.x, t.y + 14, 22, 8, 'rgba(30,18,6,0.35)');
+    if (t.dead) {
+      circ(t.x, t.y, 15, '#3a342c', '#1a1612', 2); gear(t.x - 4, t.y + 2, 9, 0.5, '#5a5248');
+      if (Math.sin(now * 3) > 0) circ(t.x + 3, t.y - 14 - ((now * 12) % 10), 5, 'rgba(60,60,60,0.5)');
+      var rp = 1 - Math.max(0, t.rebuildT) / 40;
+      ctx.beginPath(); ctx.arc(t.x, t.y, 24, -Math.PI / 2, -Math.PI / 2 + TAU * rp); ctx.strokeStyle = '#ffd36b'; ctx.lineWidth = 4; ctx.stroke();
+      text('REBUILDIN\'', t.x, t.y + 34, 11, '#ffd36b', 'center', '#000');
+    } else {
+      circ(t.x, t.y, 17, t.hurt > 0 ? '#ffffff' : '#6b5a48', '#2a1f14', 2.5);
+      for (var q = 0; q < 6; q++) { var qa = q / 6 * TAU; circ(t.x + Math.cos(qa) * 14, t.y + Math.sin(qa) * 14, 2, '#cfc9bf'); }
+      ctx.save(); ctx.translate(t.x, t.y); ctx.rotate(t.aim);
+      rr(2, -7, 30, 14, 3, '#2c2c2c', '#000', 1.5); rr(26, -9, 8, 18, 2, '#444', '#000', 1.5);
+      line(8, -3, 30, -3, '#777', 1.5); line(8, 3, 30, 3, '#777', 1.5);
+      if (t.flash > 0) { poly([[34, 0], [46, -6], [42, 0], [46, 6]], '#ffe27a'); circ(36, 0, 5, '#fff6c8'); }
+      ctx.restore();
+      circ(t.x - 2, t.y, 8, '#8a7a6a', '#2a1f14', 2); circ(t.x - 4, t.y - 2, 2, '#c22'); circ(t.x, t.y - 2, 2, '#c22');
+      if (t.hp < t.maxHp) hpBar(t.x, t.y - 28, 34, t.hp / t.maxHp, '#6be04a');
+    }
+    ctx.restore();
+  }
+  function drawPickup(p) {
+    var bob = Math.sin(now * 4 + p.x) * 3;
+    if (p.kind === 'teef') { var a = p.t > p.life - 3 ? (Math.sin(now * 20) > 0 ? 1 : 0.3) : 1; ctx.save(); ctx.globalAlpha = a; poly([[p.x - 5, p.y - 6 + bob], [p.x + 5, p.y - 6 + bob], [p.x + 3, p.y + 2 + bob], [p.x, p.y + 7 + bob], [p.x - 3, p.y + 2 + bob]], '#fffbe0', '#9a8a50', 1.5); ctx.restore(); }
+    else if (p.kind === 'scrap') { ell(p.x, p.y + 8, 22, 7, 'rgba(40,25,10,0.3)'); poly([[p.x - 22, p.y + 8], [p.x - 10, p.y - 12], [p.x + 4, p.y - 6], [p.x + 20, p.y + 8]], '#8a7a6a', '#4a3a2a', 2); rr(p.x - 8, p.y - 10, 12, 8, 2, '#a5622e'); gear(p.x + 8, p.y - 2, 7, now, '#c9b04a'); circ(p.x - 12, p.y + 2, 3, '#666'); if (Math.sin(now * 3 + p.x) > 0.7) text('✦', p.x + 14, p.y - 16, 12, '#fff'); }
+    else if (p.kind === 'grub') { ell(p.x, p.y + 10, 12, 4, 'rgba(40,25,10,0.3)'); rr(p.x - 4, p.y - 2 + bob, 8, 12, 3, '#f3e6c8', '#8a7a5a', 1); ctx.beginPath(); ctx.arc(p.x, p.y - 2 + bob, 12, Math.PI, TAU); ctx.closePath(); ctx.fillStyle = '#e04030'; ctx.fill(); ctx.strokeStyle = '#7a1a10'; ctx.lineWidth = 1.5; ctx.stroke(); circ(p.x - 5, p.y - 7 + bob, 2.2, '#fff'); circ(p.x + 4, p.y - 9 + bob, 2.5, '#fff'); circ(p.x + 1, p.y - 4 + bob, 1.6, '#fff'); }
+  }
+  function drawPod(p) {
+    if (!p.landed) { var k = 1 - p.t / 2.2; ell(p.x, p.y, 20 + k * 20, (20 + k * 20) * 0.5, 'rgba(20,10,0,' + (0.15 + k * 0.35) + ')'); circ(p.x, p.y, 60, null, 'rgba(255,60,40,' + (0.4 + 0.4 * Math.sin(now * 16)) + ')', 2); if (p.t < 0.5) { var hy = p.t / 0.5 * 300; poly([[p.x - 16, p.y - hy], [p.x, p.y - hy - 40], [p.x + 16, p.y - hy]], '#3a66c4', '#1d3570', 2); line(p.x, p.y - hy - 40, p.x, p.y - hy - 90, 'rgba(255,180,80,0.7)', 6); } return; }
+    var a = p.age > 22 ? (25 - p.age) / 3 : 1; ctx.save(); ctx.globalAlpha = Math.max(0, a);
+    for (var i = 0; i < 5; i++) { var an = i / 5 * TAU; poly([[p.x, p.y], [p.x + Math.cos(an - 0.3) * 30, p.y + Math.sin(an - 0.3) * 30], [p.x + Math.cos(an + 0.3) * 30, p.y + Math.sin(an + 0.3) * 30]], '#3a66c4', '#1d3570', 1.5); }
+    circ(p.x, p.y, 14, '#6f7f96', '#34405a', 2); circ(p.x, p.y, 5, '#e3c34a');
+    ctx.restore();
+  }
+  function drawBullet(b) {
+    if (b.kind === 'dakka') line(b.x, b.y, b.x - b.vx * 0.025, b.y - b.vy * 0.025, b.big ? '#ffd23a' : '#ffe27a', b.big ? 4 : 3);
+    else if (b.kind === 'bolt') { line(b.x, b.y, b.x - b.vx * 0.03, b.y - b.vy * 0.03, 'rgba(140,200,255,0.8)', 4); circ(b.x, b.y, 2.5, '#fff'); }
+    else { circ(b.x, b.y, 9, 'rgba(255,140,40,0.5)'); circ(b.x, b.y, 5, '#fff3c0'); }
+  }
+  function drawPart(p) {
+    var k = p.t / p.life;
+    if (p.kind === 'puff') { ctx.save(); ctx.globalAlpha = 1 - k; circ(p.x, p.y, p.r * (0.6 + k), p.col); ctx.restore(); }
+    else if (p.kind === 'gear') { ctx.save(); ctx.globalAlpha = 1 - k * 0.6; gear(p.x, p.y, p.r, p.rot, p.col); ctx.restore(); }
+    else if (p.kind === 'bolt') { ctx.save(); ctx.globalAlpha = 1 - k * 0.6; ctx.translate(p.x, p.y); ctx.rotate(p.rot); rr(-p.r, -2, p.r * 2, 4, 1, p.col); rr(-p.r - 2, -3.5, 4, 7, 1, p.col); ctx.restore(); }
+    else { ctx.save(); ctx.globalAlpha = 1 - k; circ(p.x, p.y, p.r, p.col); ctx.restore(); }
+  }
+
+  // ---------- render ----------
+  function btn(x, y, w, h, label, cb, opt) {
+    opt = opt || {};
+    buttons.push({ x: x, y: y, w: w, h: h, id: opt.id || label, cb: cb, hold: !!opt.hold });
+    var hot = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h && !touchMode;
+    rr(x, y + 3, w, h, 10, 'rgba(0,0,0,0.35)');
+    rr(x, y, w, h, 10, opt.on ? (opt.onCol || '#5fae3a') : (hot ? (opt.hot || '#ffd84a') : (opt.col || '#e8b82a')), '#3a2a0a', 2.5);
+    text(label, x + w / 2, y + h / 2 + 1, opt.size || 18, opt.tc || '#2a1a05');
+  }
+  function roundBtn(x, y, r, label, id, cb, col, hold, active) {
+    buttons.push({ x: x - r, y: y - r, w: r * 2, h: r * 2, id: id, cb: cb || function () {}, hold: !!hold });
+    circ(x, y, r, active ? 'rgba(255,255,255,0.45)' : (col || 'rgba(255,255,255,0.2)'), 'rgba(255,255,255,0.7)', 3);
+    text(label, x, y + 1, r > 40 ? 17 : 13, '#fff', 'center', '#000');
+  }
+  function render() {
+    buttons = [];
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (state === 'title') { drawTitle(); return; }
+    var sx = shake ? rnd(-shake, shake) * 0.6 : 0, sy = shake ? rnd(-shake, shake) * 0.6 : 0;
+    var cx = Math.round(cam.x), cy = Math.round(cam.y);
+    ctx.drawImage(world, cx, cy, W, H, sx, sy, W, H);
+    ctx.save(); ctx.translate(-cx + sx, -cy + sy);
+    var vx0 = cx - 120, vy0 = cy - 120, vx1 = cx + W + 120, vy1 = cy + H + 120;
+    function vis(o) { return o.x > vx0 && o.x < vx1 && o.y > vy0 && o.y < vy1; }
+    drawCamp();
+    zones.forEach(function (z) { if (vis(z)) { drawZone(z); drawFort(z); } });
+    pickups.forEach(function (p) { if (vis(p)) drawPickup(p); });
+    pods.forEach(function (p) { if (p.landed && vis(p)) drawPod(p); });
+    var list = [];
+    orks.forEach(function (o) { if (vis(o)) list.push(o); }); marines.forEach(function (m) { if (vis(m)) list.push(m); });
+    if (!boss.dead) list.push(boss);
+    list.sort(function (a, b) { return a.y - b.y; });
+    marines.forEach(function (m) { if (vis(m)) drawTelegraph(m); });
+    if (bunker) drawBunker();
+    list.forEach(function (u) { if (u === boss) drawWarboss(); else if (u.side === 'ork') drawBoy(u); else drawMarine(u); });
+    marines.forEach(function (m) { if (vis(m) && m.hp < m.maxHp && m.type !== 'dread') hpBar(m.x, m.y - 30 - (m.hop || 0), 26, m.hp / m.maxHp, '#5aa0ff'); });
+    orks.forEach(function (o) { if (vis(o) && o.hp < o.maxHp) hpBar(o.x, o.y - (o.type === 'kan' ? 36 : 28), o.type === 'kan' ? 34 : 22, o.hp / o.maxHp, '#6be04a'); });
+    pods.forEach(function (p) { if (!p.landed) drawPod(p); });
+    bullets.forEach(function (b) { if (vis(b)) drawBullet(b); });
+    parts.forEach(function (p) { if (vis(p)) drawPart(p); });
+    if (cmd) {
+      var mcol = cmd.marker === 'attack' ? '#ff5a3a' : '#6dff4a', mxx = cmd.x, myy = cmd.y;
+      if (cmd.kind === 'attack' && cmd.target) { mxx = cmd.target.x; myy = cmd.target.y; }
+      ctx.save(); ctx.globalAlpha = 0.9;
+      var kt = Math.min(1, cmd.t * 3), rad = 10 + (1 - kt) * 18 + (mouse.rdown ? Math.sin(now * 10) * 2 : 0);
+      circ(mxx, myy, rad, null, mcol, 3); circ(mxx, myy, 3, mcol);
+      if (cmd.marker === 'attack') { line(mxx - 17, myy, mxx - 9, myy, mcol, 3); line(mxx + 9, myy, mxx + 17, myy, mcol, 3); line(mxx, myy - 17, mxx, myy - 9, mcol, 3); line(mxx, myy + 9, mxx, myy + 17, mcol, 3); }
+      if (cmd.path && cmd.path.length > 1) { for (var pi = cmd.i; pi < cmd.path.length - 1; pi++) { var q = cmd.path[pi]; if (Math.hypot(q.x - boss.x, q.y - boss.y) > 30) circ(q.x, q.y, 2.5, 'rgba(109,255,74,0.5)'); } }
+      ctx.restore();
+    }
+    floaters.forEach(function (f) { ctx.save(); ctx.globalAlpha = Math.max(0, 1 - f.t / 1.2); text(f.text, f.x, f.y, f.size, f.col, 'center', '#000'); ctx.restore(); });
+    if (!boss.dead && !touchMode && mouse.active > now - 3) { var mx = mouse.x + cx, my = mouse.y + cy; circ(mx, my, 10, null, 'rgba(255,240,120,0.9)', 2); line(mx - 15, my, mx - 6, my, '#ffe14d', 2); line(mx + 6, my, mx + 15, my, '#ffe14d', 2); }
+    ctx.restore();
+    // offscreen marker for nearest objective
+    drawObjArrow(); drawAlertArrow();
+    if (boss.hurt > 0) { ctx.save(); ctx.globalAlpha = boss.hurt * 1.5; ctx.strokeStyle = '#ff3a2a'; ctx.lineWidth = 24; ctx.strokeRect(0, 0, W, H); ctx.restore(); }
+    drawHUD();
+    if (banner && !paused && state === 'play') {
+      var k = banner.t / banner.dur, a = k < 0.1 ? k * 10 : k > 0.8 ? (1 - k) * 5 : 1, sc = 1 + (k < 0.1 ? (0.1 - k) * 4 : 0);
+      ctx.save(); ctx.globalAlpha = a; ctx.translate(W / 2, 210); ctx.scale(sc, sc);
+      text(banner.text, 0, 0, 44, banner.col, 'center', '#1a0d00');
+      if (banner.sub) text(banner.sub, 0, 42, 20, '#fff', 'center', '#000');
+      ctx.restore();
+    }
+    if (paused) drawPause();
+    if (state === 'over') drawOver();
+    if (state === 'mission') drawMissionDone();
+    if (state === 'victory') drawVictory();
+  }
+  function drawAlertArrow() {
+    if (cat.st === 'idle' || !cat.z) return;
+    var g = cat.z, sxp = g.x - cam.x, syp = g.y - cam.y;
+    if (sxp > 20 && sxp < W - 20 && syp > 60 && syp < H - 20) return;
+    var a = Math.atan2(syp - H / 2, sxp - W / 2), r = 230;
+    var ax = W / 2 + Math.cos(a) * Math.min(r * 1.9, W / 2 - 50), ay = H / 2 + Math.sin(a) * Math.min(r, H / 2 - 70);
+    ctx.save(); ctx.translate(ax, ay); ctx.rotate(a); ctx.globalAlpha = 0.7 + 0.3 * Math.sin(now * 10);
+    poly([[22, 0], [-10, -15], [-3, 0], [-10, 15]], '#ff3a2a', '#400', 2); ctx.restore();
+    text('BEACON ' + g.name + '!', ax, ay + (syp < H / 2 ? 24 : -24), 12, '#ff9a7a', 'center', '#000');
+  }
+  function drawObjArrow() {
+    var g = chargeGoal || computeChargeGoal();
+    var sxp = g.x - cam.x, syp = g.y - cam.y;
+    if (sxp > 20 && sxp < W - 20 && syp > 60 && syp < H - 20) return;
+    var a = Math.atan2(syp - H / 2, sxp - W / 2), r = 230;
+    var ax = W / 2 + Math.cos(a) * Math.min(r * 1.9, W / 2 - 50), ay = H / 2 + Math.sin(a) * Math.min(r, H / 2 - 70);
+    ctx.save(); ctx.translate(ax, ay); ctx.rotate(a); ctx.globalAlpha = 0.6 + 0.3 * Math.sin(now * 6);
+    poly([[18, 0], [-8, -12], [-2, 0], [-8, 12]], '#ffe14d', '#3a2a0a', 2); ctx.restore();
+  }
+  function drawHUD() {
+    rr(0, 0, W, 46, 0, 'rgba(25,15,5,0.72)');
+    // health
+    ctx.save(); ctx.translate(22, 24); circ(0, 0, 14, '#4f9e30', '#1d3d10', 2); circ(4, -3, 3, '#fff'); circ(5, -3, 1.5, '#d22'); poly([[0, 4], [2, -1], [4, 4]], '#fffbe8'); ctx.restore();
+    var f = boss.hp / boss.maxHp;
+    rr(42, 13, 184, 20, 8, '#2a1a0a', '#000', 2);
+    rr(44, 15, Math.max(0, 180 * f), 16, 7, f > 0.5 ? '#5fdc3a' : f > 0.25 ? '#ffc93a' : '#ff5a3a');
+    text('BOSS ' + Math.ceil(boss.hp) + '/' + boss.maxHp, 134, 24, 13, '#fff', 'center', '#000');
+    // teef
+    poly([[244, 14], [258, 14], [256, 26], [251, 34], [246, 26]], '#fffbe0', '#9a8a50', 1.5);
+    text(String(teef), 266, 24, 20, '#fff4a8', 'left', '#000');
+    // boyz
+    text('BOYZ ' + capUsed() + '/' + DF.cap, 316, 24, 16, '#b6ff8f', 'left', '#000');
+    // waaagh
+    var wf = waaaghT > 0 ? waaaghT / 6 : 1 - Math.max(0, waaaghCd) / 25, ready = waaaghCd <= 0;
+    buttons.push({ x: 420, y: 8, w: 150, h: 30, id: 'waaagh', cb: doWaaagh });
+    rr(420, 8, 150, 30, 8, '#2a1a0a', ready ? '#7dff6b' : '#000', 2);
+    rr(422, 10, 146 * clamp(wf, 0, 1), 26, 7, waaaghT > 0 ? '#ff7a3a' : ready ? (Math.sin(now * 8) > 0 ? '#5fdc3a' : '#7dff6b') : '#4a7a30');
+    text(waaaghT > 0 ? 'WAAAGH!!!' : ready ? 'WAAAGH! READY' : 'WAAAGH ' + Math.ceil(waaaghCd), 495, 24, 13, '#fff', 'center', '#000');
+    // mode
+    btn(580, 8, 128, 30, mode === 'follow' ? 'FOLLOW ME' : 'CHAAARGE!', toggleMode, { size: 14, on: mode === 'charge', onCol: '#ff8a3a', col: '#9be07a' });
+    btn(W - 96, 8, 40, 30, '||', togglePause, { size: 15 });
+    btn(W - 50, 8, 42, 30, muted ? '🔇' : '🔊', function () { muted = !muted; }, { size: 15 });
+    btn(716, 8, 54, 30, 'CALL', callUnit, { size: 13, col: teef >= ORK_T[CALL_ORDER[callSel]].cost ? '#e8b82a' : '#9a8a6a' });
+    // objective
+    var M = MISSIONS[missionIdx], held = zones.filter(function (z) { return z.owner === 'ork'; }).length;
+    var obj = 'Beacons ' + held + '/' + zones.length;
+    if (bunker) obj += bunker.alive ? '  •  Bunker: STANDING' : '  •  Bunker: SMASHED ✓';
+    if (dread) obj += dread.dead ? '  •  Dreadnought: SMASHED ✓' : '  •  Dreadnought: STOMPING';
+    rr(8, 52, 560, 44, 8, 'rgba(25,15,5,0.55)');
+    text('Mission ' + (missionIdx + 1) + ': ' + M.name, 18, 64, 15, '#ffe14d', 'left', '#000');
+    if (holdT > 0) { if (holdPaused) obj = 'HOLD PAUSED - retake da beacons!  ' + obj; else { var left = Math.ceil((M.hold || 0) - holdT); obj = 'HOLD DA BEACONS: ' + left + 's left!  ' + obj; } }
+    text(obj, 18, 84, 14, '#fff', 'left', '#000');
+    if (cat.st !== 'idle' && cat.z) {
+      var eta = counterEta(), blink = Math.sin(now * 8) > 0;
+      rr(8, 100, 360, 28, 8, blink ? 'rgba(170,25,10,0.88)' : 'rgba(120,20,10,0.88)', '#ff9a7a', 2);
+      text('⚠ MARINES ATTACKIN\' BEACON ' + cat.z.name + '!  ' + (cat.st === 'pod' ? 'Pod droppin\'...' : 'Arrive in ~' + eta + 's'), 18, 114, 14, '#fff', 'left', '#000');
+    }
+    // minimap
+    var mx = W - 170, my = 52;
+    rr(mx - 3, my - 3, 166, 113, 6, 'rgba(0,0,0,0.6)');
+    ctx.drawImage(mini, mx, my);
+    var s = 160 / WW;
+    zones.forEach(function (z) { circ(mx + z.x * s, my + z.y * s, 5, z.owner === 'ork' ? '#5fdc3a' : z.owner === 'mar' ? '#4a86ff' : '#ddd', '#000', 1); });
+    if (bunker && bunker.alive) rr(mx + bunker.x * s - 5, my + bunker.y * s - 4, 10, 8, 2, '#4a86ff', '#fff', 1.5);
+    var c0 = MISSIONS[missionIdx].camp; rr(mx + c0[0] * s - 4, my + c0[1] * s - 4, 8, 8, 1, '#a5622e', '#000', 1);
+    pods.forEach(function (p) { if (!p.landed) circ(mx + p.x * s, my + p.y * s, 4, Math.sin(now * 16) > 0 ? '#ff4a3a' : '#fff'); });
+    if (cat.st !== 'idle' && cat.z) {
+      var pr = 5 + ((now * 14) % 10), zx = mx + cat.z.x * s, zy = my + cat.z.y * s;
+      ctx.save(); ctx.globalAlpha = 1 - (pr - 5) / 10; circ(zx, zy, pr, null, '#ff3a2a', 2.5); ctx.restore();
+      circ(zx, zy, 7, null, '#ff3a2a', 2);
+      if (cat.pod) { line(mx + cat.pod.x * s, my + cat.pod.y * s, zx, zy, 'rgba(255,60,40,0.7)', 1.5); circ(mx + cat.pod.x * s, my + cat.pod.y * s, 4, '#ff3a2a', '#fff', 1); }
+      text('!', zx, zy - 1, 11, '#fff', 'center', '#a00');
+    }
+    zones.forEach(function (z) { if (z.fort) circ(mx + z.x * s, my + z.y * s, 8, null, 'rgba(125,255,107,0.9)', 1.5); });
+    ctx.fillStyle = '#7dff6b'; orks.forEach(function (o) { ctx.fillRect(mx + o.x * s - 1, my + o.y * s - 1, 2.5, 2.5); });
+    ctx.fillStyle = '#7ab4ff'; marines.forEach(function (m) { var z = m.type === 'dread' ? 5 : 3; ctx.fillRect(mx + m.x * s - z / 2, my + m.y * s - z / 2, z, z); });
+    circ(mx + boss.x * s, my + boss.y * s, 3.5, '#ffe14d', '#000', 1);
+    ctx.strokeStyle = 'rgba(255,255,255,0.7)'; ctx.lineWidth = 1; ctx.strokeRect(mx + cam.x * s, my + cam.y * s, W * s, H * s);
+    // boss bar
+    if (dread && !dread.dead && Math.hypot(dread.x - boss.x, dread.y - boss.y) < 800) {
+      rr(W / 2 - 160, 104, 320, 26, 8, 'rgba(0,0,0,0.6)'); rr(W / 2 - 156, 108, 312 * dread.hp / dread.maxHp, 18, 6, '#5aa0ff');
+      text('DREADNOUGHT', W / 2, 117, 13, '#fff', 'center', '#000');
+    }
+    // reinforcement panel
+    var type = CALL_ORDER[callSel], T = ORK_T[type], px = touchMode ? W / 2 - 150 : W / 2 - 170, py = H - 58, pw = touchMode ? 300 : 340;
+    rr(px, py, pw, 50, 10, 'rgba(25,15,5,0.72)', '#000', 2);
+    btn(px + 6, py + 7, 36, 36, '◀', function () { cycle(-1); }, { size: 16 });
+    ctx.save(); ctx.translate(px + 66, py + 30); var fake = { type: type, x: 0, y: 0, r: T.r, face: 0, anim: now * 3, hurt: 0, waaagh: 0, lunge: 0 }; ctx.scale(type === 'kan' ? 0.7 : 1, type === 'kan' ? 0.7 : 1); drawBoy(fake); ctx.restore();
+    text(T.name, px + 92, py + 17, 15, '#fff', 'left', '#000');
+    text(T.cost + ' teef' + (touchMode ? '' : '  [Q/E pick, R call]'), px + 92, py + 36, 12, teef >= T.cost ? '#fff4a8' : '#ff9a7a', 'left', '#000');
+    btn(px + pw - 42, py + 7, 36, 36, '▶', function () { cycle(1); }, { size: 16 });
+    // touch controls
+    if (touchMode) {
+      circ(110, H - 110, 60, 'rgba(255,255,255,0.08)', 'rgba(255,255,255,0.3)', 2);
+      if (joy.id !== null) { circ(joy.ox, joy.oy, 50, 'rgba(255,255,255,0.12)', 'rgba(255,255,255,0.5)', 2); var jx = clamp(joy.x - joy.ox, -50, 50), jy = clamp(joy.y - joy.oy, -50, 50); circ(joy.ox + jx, joy.oy + jy, 22, 'rgba(255,255,255,0.5)'); }
+      else text('MOVE', 110, H - 110, 14, 'rgba(255,255,255,0.6)');
+      var held2 = false; for (var id in touchHold) if (touchHold[id] === 'shoot') held2 = true;
+      roundBtn(W - 84, H - 92, 48, 'KLAW', 'klaw', function () { kp.Space = true; }, 'rgba(230,180,30,0.35)');
+      roundBtn(W - 194, H - 66, 38, 'SHOOT', 'shoot', null, 'rgba(255,220,80,0.25)', true, held2);
+      roundBtn(W - 72, H - 200, 32, 'DASH', 'dash', function () { kp.ShiftLeft = true; });
+      roundBtn(W - 170, H - 170, 32, 'CALL', 'tcall', callUnit, 'rgba(150,230,110,0.3)');
+    }
+    if (pad.note > 0) { rr(W / 2 - 150, H - 112, 300, 34, 10, 'rgba(0,0,0,0.6)'); text('🎮 Controller connected!', W / 2, H - 95, 16, '#fff'); }
+    if (hintT < 14 && !touchMode && !pad.gp && state === 'play') { ctx.save(); ctx.globalAlpha = hintT > 11 ? (14 - hintT) / 3 : 1; rr(W / 2 - 300, H - 102, 600, 38, 10, 'rgba(0,0,0,0.55)'); text('Right-click: move / attack • Left-click: shoot • Space: klaw • Shift: dash • W / F: WAAAGH! • C: Follow/Charge', W / 2, H - 83, 13, '#fff'); ctx.restore(); }
+  }
+  function overlay(a) { rr(0, 0, W, H, 0, 'rgba(10,6,2,' + (a || 0.6) + ')'); }
+  function drawPause() {
+    overlay(0.55); text('PAUSED', W / 2, 180, 54, '#ffe14d', 'center', '#000');
+    btn(W / 2 - 110, 250, 220, 52, 'Keep Fightin\'', togglePause);
+    btn(W / 2 - 110, 318, 220, 52, 'Restart Mission', function () { startMission(missionIdx); });
+    btn(W / 2 - 110, 386, 220, 52, 'Title Screen', function () { state = 'title'; paused = false; });
+  }
+  function drawOver() {
+    overlay(0.6);
+    text('DA BOSS GOT KNOCKED OUT!', W / 2, 170, 42, '#ff9a6b', 'center', '#000');
+    text('Don\'t worry, Orks always come back for more!', W / 2, 220, 20, '#fff', 'center', '#000');
+    text('Tip: ' + pick2(['Dodge da red lines - dat means a Marine is aimin\'!', 'Call more boyz with yer teef!', 'Use WAAAGH! when lots of Marines are close.', 'Eat mushrooms to heal up!', 'Dash out of red circles!']), W / 2, 260, 16, '#ffe14d', 'center', '#000');
+    btn(W / 2 - 120, 310, 240, 56, 'RETRY MISSION ' + (missionIdx + 1), function () { startMission(missionIdx); }, { size: 18 });
+    btn(W / 2 - 120, 380, 240, 48, 'Title Screen', function () { state = 'title'; }, { size: 16 });
+  }
+  var tipIdx = 0; function pick2(a) { if (overT < 0.02) tipIdx = Math.floor(Math.random() * a.length); return a[tipIdx % a.length]; }
+  function drawMissionDone() {
+    overlay(0.55);
+    text('MISSION COMPLETE!', W / 2, 78, 48, '#7dff6b', 'center', '#000');
+    text(MISSIONS[missionIdx].name + ' - WAAAGH!', W / 2, 122, 21, '#fff', 'center', '#000');
+    drawToast(160);
+    text('Marines poofed: ' + stats.kills + '    Boyz called: ' + stats.called + '    Time: ' + fmtTime(missionTime), W / 2, 200, 18, '#ffe14d', 'center', '#000');
+    var bt = (loadSave() || freshSave()).best[missionIdx + ':' + diffKey];
+    if (bt) text('Best time (' + DF.name + '): ' + fmtTime(bt.t), W / 2, 224, 15, '#fff', 'center', '#000');
+    drawCodeBox(272);
+    text('Write it down! On the title screen, press ENTER CODE to get back here.', W / 2, 316, 13, '#b6ff8f', 'center', '#000');
+    text('Next up: Mission ' + (missionIdx + 2) + ' - ' + MISSIONS[missionIdx + 1].name, W / 2, 350, 18, '#fff', 'center', '#000');
+    btn(W / 2 - 250, 380, 240, 58, 'NEXT MISSION', function () { startMission(missionIdx + 1); }, { size: 20 });
+    btn(W / 2 + 10, 380, 240, 58, 'Title Screen', function () { state = 'title'; titleMode = null; }, { size: 18, col: '#9be07a' });
+  }
+  function drawVictory() {
+    overlay(0.55);
+    text('DA WAAAGH WON!', W / 2, 90, 58, '#7dff6b', 'center', '#000');
+    text('All da beacons are ours and da Marines ran home!', W / 2, 145, 21, '#fff', 'center', '#000');
+    text('You are da BIGGEST, MEANEST Warboss! (' + DF.name + ')', W / 2, 178, 19, '#ffe14d', 'center', '#000');
+    drawToast(218);
+    drawCodeBox(285);
+    text('Time: ' + fmtTime(missionTime) + '    Marines poofed: ' + stats.kills, W / 2, 335, 16, '#fff', 'center', '#000');
+    btn(W / 2 - 110, 370, 220, 56, 'Title Screen', function () { state = 'title'; titleMode = null; }, { size: 20 });
+  }
+  function submitCode(str) {
+    var got = readCode(str);
+    if (!got) { codeMsg = 'Hmm, dat code is not right. Try again!'; sfx.lost(); return; }
+    var s = mergeSave(loadSave(), got); writeSave(s); setDiff(s.diff);
+    titleMode = null; codePick = []; codeTyped = ''; codeMsg = '';
+    showBanner('CODE ACCEPTED!', 'Mission ' + s.unlocked + ' is unlocked!', '#7dff6b', 2.5); sfx.cap();
+  }
+  function askNewGame() { if (hasProgress(loadSave())) { titleMode = 'confirm'; } else startGame(0); }
+  function drawTitle() {
+    ctx.drawImage(world, 300, 200, W, H, 0, 0, W, H);
+    overlay(0.5);
+    text('ORK WARBOSS', W / 2, 48, 58, '#7dff6b', 'center', '#123a08');
+    text('W A A A G H !', W / 2, 92, 24, '#ffe14d', 'center', '#000');
+    ctx.save(); ctx.translate(105, 290); ctx.scale(2.2, 2.2); var sv = boss; boss = { x: 0, y: 0, face: 0.3, anim: now * 2, swing: 0, hurt: 0, dashT: 0, dead: false }; var wt = waaaghT; waaaghT = 0; drawWarboss(); boss = sv; waaaghT = wt; ctx.restore();
+    ctx.save(); ctx.translate(858, 290); ctx.scale(2.2, 2.2); drawMarine({ type: 'tac', x: 0, y: 0, r: 14, face: Math.PI, anim: now * 2, hurt: 0 }); ctx.restore();
+    rr(205, 112, 550, 262, 14, 'rgba(25,15,5,0.78)', '#e8b82a', 2);
+    var L = [
+      ['Lead yer Ork mob against da Space Marines!', '#fff'],
+      ['Grab da beacons, smash da bunker, beat da big Dreadnought!', '#fff'],
+      ['Captured beacons grow a FORT: turret + guards. Defend them!', '#b6ff8f'],
+      ['RED LINES & CIRCLES = a Marine attack is coming. MOVE!', '#ff9a7a'],
+      ['MOUSE: RIGHT-click to move (hold + drag to steer)', '#ffe14d'],
+      ['Right-click a Marine to attack it • LEFT-click to shoot', '#ffe14d'],
+      ['KEYS: Space / J klaw • Shift dash • W / F WAAAGH! • C Follow/Charge', '#ffe14d'],
+      ['Q / E pick boy • R call boy • P pause • M sound', '#ffe14d'],
+      ['TOUCH: stick on left, buttons on right', '#9fd3ff'],
+      ['XBOX: L-stick move, R-stick aim, A klaw, X/RT shoot, B dash,', '#9fd3ff'],
+      ['Y follow/charge, LB/RB pick, D-pad up call, LT WAAAGH!, Start pause', '#9fd3ff']
+    ];
+    for (var i = 0; i < L.length; i++) text(L[i][0], W / 2, 130 + i * 22.5, i < 4 ? 14 : 13, L[i][1], 'center', '#000');
+    var sv = loadSave(), prog = hasProgress(sv);
+    text('Difficulty:', 128, 398, 16, '#fff', 'center', '#000');
+    ['easy', 'normal', 'hard'].forEach(function (k, i) { btn(180 + i * 112, 378, 104, 40, DIFFS[k].name + (k === 'normal' ? ' ★' : ''), function () { setDiff(k); }, { on: diffKey === k, size: 16 }); });
+    if (prog) {
+      var cont = sv.done[3] ? 4 : Math.min(4, sv.unlocked);
+      btn(524, 378, 150, 40, 'CONTINUE: Mission ' + cont, continueGame, { size: 14, col: '#9be07a' });
+      btn(684, 378, 150, 40, 'ENTER CODE', function () { titleMode = 'code'; codePick = []; codeTyped = ''; codeMsg = ''; }, { size: 15, col: '#9fd3ff' });
+    } else {
+      btn(560, 378, 274, 40, 'ENTER CODE', function () { titleMode = 'code'; codePick = []; codeTyped = ''; codeMsg = ''; }, { size: 15, col: '#9fd3ff' });
+    }
+    // mission select
+    text('Missions:', 128, 450, 16, '#fff', 'center', '#000');
+    for (var mi = 0; mi < 4; mi++) {
+      var unl = !sv ? mi === 0 : mi < sv.unlocked, dn = sv && sv.done[mi];
+      (function (mi, unl, dn) {
+        var x = 180 + mi * 164;
+        btn(x, 430, 156, 40, (unl ? '' : '🔒 ') + (mi + 1) + '. ' + MISSIONS[mi].name + (dn ? ' ✓' : ''), function () { if (unl) startGame(mi); else { showBanner('LOCKED!', 'Beat Mission ' + mi + ' first!', '#ff9a7a', 1.6); } }, { size: 12, col: unl ? (dn ? '#9be07a' : '#e8b82a') : '#8a7a6a' });
+      })(mi, unl, dn);
+    }
+    if (prog) btn(W / 2 - 130, 482, 260, 50, 'NEW GAME', askNewGame, { size: 22 });
+    else btn(W / 2 - 130, 482, 260, 50, 'START! (Enter)', function () { startGame(0); }, { size: 22 });
+    var st = storageOK ? 'Auto-save: ON' : 'Auto-save: OFF here - use yer Mission Code!';
+    text(st + (prog && sv.diff ? '   •   Saved difficulty: ' + DIFFS[sv.diff].name : ''), W / 2, 548, 13, storageOK ? '#b6ff8f' : '#ffd27a', 'center', '#000');
+    btn(W - 52, 10, 42, 32, muted ? '🔇' : '🔊', function () { muted = !muted; }, { size: 15 });
+    if (pad.note > 0) text('🎮 Controller connected! Press A to start', W / 2, 580, 14, '#fff', 'center', '#000');
+    else text('Using a controller? Press any button on it once.', W / 2, 580, 13, 'rgba(255,255,255,0.75)', 'center', '#000');
+    if (banner && state === 'title') { ctx.save(); ctx.globalAlpha = Math.min(1, (banner.dur - banner.t) * 2); text(banner.text, W / 2, 250, 40, banner.col, 'center', '#1a0d00'); ctx.restore(); }
+    if (titleMode === 'confirm') drawConfirm();
+    if (titleMode === 'code') drawCodeEntry();
+  }
+  function drawConfirm() {
+    buttons = [];
+    overlay(0.7);
+    rr(W / 2 - 270, 170, 540, 260, 16, 'rgba(25,15,5,0.95)', '#e8b82a', 3);
+    text('Start over?', W / 2, 215, 40, '#ffe14d', 'center', '#000');
+    text('Your save will be erased!', W / 2, 262, 22, '#fff', 'center', '#000');
+    text('(Yer Mission Codes still work.)', W / 2, 292, 15, '#b6ff8f', 'center', '#000');
+    btn(W / 2 - 240, 330, 220, 60, 'No, keep it!', function () { titleMode = null; }, { size: 20, col: '#9be07a' });
+    btn(W / 2 + 20, 330, 220, 60, 'Yes, start over', function () { clearSave(); setDiff('normal'); startGame(0); }, { size: 19, col: '#ff9a6b' });
+  }
+  function drawCodeEntry() {
+    buttons = [];
+    overlay(0.72);
+    rr(110, 40, 740, 530, 16, 'rgba(25,15,5,0.96)', '#e8b82a', 3);
+    text('ENTER YER MISSION CODE', W / 2, 76, 30, '#ffe14d', 'center', '#000');
+    text('Tap the 3 words, or type them on the keyboard.', W / 2, 108, 15, '#fff', 'center', '#000');
+    for (var s = 0; s < 3; s++) {
+      rr(W / 2 - 300 + s * 205, 124, 190, 42, 8, '#1a1006', s === codePick.length ? '#7dff6b' : '#8a7a3a', 2);
+      text(codePick[s] || (codeTyped ? '' : '?'), W / 2 - 205 + s * 205, 145, 20, '#ffe14d');
+    }
+    if (codeTyped) { rr(W / 2 - 300, 124, 600, 42, 8, '#1a1006'); text(codeTyped, W / 2, 145, 20, '#ffe14d'); }
+    CODE_WORDS.forEach(function (w, i) {
+      var col = i % 4, row = Math.floor(i / 4);
+      btn(W / 2 - 320 + col * 162, 180 + row * 52, 152, 44, w, function () { if (codeTyped) codeTyped = ''; if (codePick.length < 3) codePick.push(w); codeMsg = ''; }, { size: 17 });
+    });
+    if (codeMsg) text(codeMsg, W / 2, 398, 16, '#ff9a7a', 'center', '#000');
+    btn(W / 2 - 330, 420, 200, 52, 'Back', function () { if (codeTyped) codeTyped = codeTyped.slice(0, -1); else codePick.pop(); codeMsg = ''; }, { size: 18, col: '#c9b89a' });
+    btn(W / 2 - 110, 420, 220, 52, 'CHECK CODE', function () { submitCode(codeTyped ? codeTyped : codePick.join('-')); }, { size: 19, col: '#9be07a' });
+    btn(W / 2 + 130, 420, 200, 52, 'Cancel', function () { titleMode = null; }, { size: 18, col: '#ffd27a' });
+    text('Backspace = erase • Enter = check • Esc = cancel', W / 2, 500, 13, 'rgba(255,255,255,0.7)');
+  }
+  // ---------- loop ----------
+  buildMap(0); orks = []; marines = []; squads = []; bullets = []; pods = []; pickups = []; parts = []; floaters = []; zones = [];
+  boss = { x: 0, y: 0, hp: 1, maxHp: 1, dead: false };
+  var running = true, last = performance.now(), raf = 0, frames = 0, fpsT = 0, fps = 60;
+  function loop(t) {
+    if (!running) return;
+    var dt = Math.min(0.05, (t - last) / 1000); last = t;
+    frames++; fpsT += dt; if (fpsT >= 1) { fps = frames / fpsT; frames = 0; fpsT = 0; }
+    try { update(dt); render(); } catch (e) { if (window.console) console.error(e); }
+    raf = requestAnimationFrame(loop);
+  }
+  raf = requestAnimationFrame(loop);
+  return {
+    destroy: function () {
+      running = false; cancelAnimationFrame(raf);
+      keyTarget.removeEventListener('keydown', onKey); keyTarget.removeEventListener('keyup', onKeyUp);
+      canvas.removeEventListener('pointerdown', onDown); window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp); window.removeEventListener('pointercancel', onUp);
+      canvas.removeEventListener('contextmenu', onCtx); window.removeEventListener('blur', onBlur);
+      try { if (ac) ac.close(); } catch (e) {}
+    },
+    step: function (sec) { var n = Math.round(sec * 60); for (var i = 0; i < n; i++) { update(1 / 60); if (state !== 'play') break; } render(); },
+    debug: function () { return { spawnLog: spawnLog, cat: { st: cat.st, cd: Math.round(cat.cd), z: cat.z ? cat.z.name : null, beaten: cat.beaten, eta: counterEta() }, forts: zones.map(function (z) { return z.fort ? { tur: !z.fort.tur.dead, hp: Math.round(z.fort.tur.hp), gar: z.fort.gar.filter(function (u) { return u && !u.dead; }).length } : null; }), holdT: holdT, holdPaused: holdPaused, save: loadSave(), storageOK: storageOK, code: lastCode, titleMode: titleMode, saveMsg: saveMsg, walls: walls.map(function (w) { return [w.x, w.y, w.w, w.h]; }), water: water.map(function (w) { return [w.x, w.y, w.w, w.h]; }), pickups: pickups.map(function (p) { return [p.kind, Math.round(p.x), Math.round(p.y)]; }), marines: marines.length, mpos: marines.map(function (m) { return [Math.round(m.x), Math.round(m.y), Math.round(m.hp * 10) / 10]; }), kills: stats.kills, cam: { x: Math.round(cam.x), y: Math.round(cam.y) }, cmd: cmd ? { kind: cmd.kind, x: Math.round(cmd.x), y: Math.round(cmd.y), path: (cmd.path || []).map(function (q) { return [Math.round(q.x), Math.round(q.y)]; }) } : null, boss: { x: Math.round(boss.x), y: Math.round(boss.y) }, hold: Math.round(holdT), state: state, mission: missionIdx, hp: boss.hp, teef: teef, orks: orks.length, marines: marines.length, zones: zones.map(function (z) { return z.owner + ':' + z.prog.toFixed(2); }).join(','), bunker: bunker ? bunker.hp : null, dread: dread ? (dread.dead ? 'dead' : dread.hp) : null, t: Math.round(missionTime), fps: Math.round(fps), stats: stats, diff: diffKey }; },
+    cheat: function (o) { o = o || {}; if (o.capture !== undefined) { var cz = zones[o.capture]; cz.owner = 'ork'; cz.prog = 1; buildFort(cz); } if (o.counter) { cat.cd = 0; } if (o.lose !== undefined) { var lz = zones[o.lose]; lz.prog = 0; lz.owner = 'none'; collapseFort(lz); } if (o.tp) { boss.x = o.tp[0]; boss.y = o.tp[1]; cam.x = clamp(boss.x - W / 2, 0, WW - W); cam.y = clamp(boss.y - H / 2, 0, WH - H); } if (o.holdT !== undefined) holdT = o.holdT; if (o.diff) setDiff(o.diff); if (o.start !== undefined) startGame(o.start); if (o.autoplay !== undefined) autoplay = o.autoplay; if (o.sloppy !== undefined) bot.sloppy = o.sloppy; if (o.teef) teef += o.teef; if (o.mute !== undefined) muted = o.mute; if (o.win) { recordWin(); if (missionIdx >= MISSIONS.length - 1) state = 'victory'; else state = 'mission'; } return true; }
+  };
+}
+var game = OrkWarboss(document.getElementById('game'), { keyTarget: window }); window.__game = game; document.getElementById('game').focus();</script></body></html>

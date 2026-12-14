@@ -1,0 +1,7 @@
+{
+  "game": "ork-warboss",
+  "version": "4.0.0",
+  "file": "OrkWarboss.html",
+  "sha256": "722e784d4b5c5c87bac68e73ff8b331e9e35c6d72c24dd5f7b695b91bd9cfdef",
+  "notes": "Beacon forts, no more endless retake loop"
+}
