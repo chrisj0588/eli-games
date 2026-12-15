@@ -2,7 +2,7 @@
 <style>html,body{margin:0;height:100%;background:#1b1209;overflow:hidden;user-select:none}body{display:flex;align-items:center;justify-content:center}canvas{width:min(100vw,160vh);height:min(62.5vw,100vh);display:block;outline:none;touch-action:none;background:#000}</style></head>
 <body><canvas id="game" tabindex="0"></canvas><script>
 function OrkWarboss(canvas, opts) {
-  var VERSION = '7.6.0'; /* v7.4.1: single version constant; build/publish keep it in sync with version.json */
+  var VERSION = '7.6.1'; /* v7.4.1: single version constant; build/publish keep it in sync with version.json */
   opts = opts || {};
   var W = 960, H = 600, WW = 2400, WH = 1600;
   canvas.width = W; canvas.height = H;
@@ -4171,6 +4171,8 @@ function OrkWarboss(canvas, opts) {
       var types = [];
       for (var i = 0; i < size; i++) types.push(chaos74() && Math.random() < esh ? elitePick74() : pick(pool));
       if (diffKey === 'normal' && n <= 2 && types.length > 3) types.length = Math.max(3, Math.round(types.length * 0.72)); /* v7.5.2: ~28% fewer in waves 1-2 */
+      if (diffKey === 'normal' && types.length > 2) types.length = Math.max(2, Math.round(types.length * 0.6)); /* v7.6.1: ~40% fewer */
+      if (diffKey === 'easy') { while (types.length < Math.round((4 + n) * 1.25) && types.length < 12) types.push(pick(pool)); } /* v7.6.1: ~25% more */
       if (diffKey === 'normal' && n <= 2) types = types.map(function (t) { return ['term', 'bike', 'dev', 'devx'].indexOf(t) >= 0 ? 'tac' : t; });
       if (n >= 3 && s === 0 && !chaos74()) types[0] = pool.indexOf('term') >= 0 ? 'term' : types[0];
       if (chaos74()) dropWavePod74(types, n); else dropWavePod(types, n);
@@ -4257,6 +4259,8 @@ function OrkWarboss(canvas, opts) {
         var types = []; var sz = 2 + Math.floor(WV.n / 2); if (chaos74()) sz = sz * 2 + 1;
         for (var i = 0; i < sz; i++) types.push(chaos74() && Math.random() < eliteShare74(WV.n) ? elitePick74() : pick(wavePool(WV.n)));
         if (diffKey === 'normal' && WV.n <= 2 && types.length > 2) types.length = Math.max(2, Math.round(types.length * 0.72));
+        if (diffKey === 'normal' && types.length > 1) types.length = Math.max(1, Math.round(types.length * 0.6)); /* v7.6.1 */
+        if (diffKey === 'easy') types.push(pick(wavePool(WV.n))); /* v7.6.1: a bit more trickle */
         if (diffKey === 'normal' && WV.n <= 2) types = types.map(function (t) { return ['term', 'bike', 'dev', 'devx'].indexOf(t) >= 0 ? 'tac' : t; });
         if (chaos74()) dropWavePod74(types, -1); else dropWavePod(types, -1);
       }
@@ -4498,7 +4502,7 @@ function OrkWarboss(canvas, opts) {
   var SPAWN_CAP74 = 110, spawnQ74 = [];
   function pendingCount74() { var c = 0; pods.forEach(function (p) { if (!p.landed) c += p.types.length; }); spawnQ74.forEach(function (q) { c += q.types.length; }); return c; }
   function dropWavePod74(types, waveNo) {
-    if (chaos74() && marines.length + pendingCount74() + types.length > SPAWN_CAP74) { spawnQ74.push({ types: types, wave: waveNo }); return null; }
+    if (chaos74() && marines.length + pendingCount74() + types.length > (diffKey === 'normal' ? 60 : SPAWN_CAP74) /* v7.6.1 */) { spawnQ74.push({ types: types, wave: waveNo }); return null; }
     return dropWavePod(types, waveNo);
   }
   function updSpawnQ74() {
@@ -4844,13 +4848,13 @@ function OrkWarboss(canvas, opts) {
   }
   function strikeInterval75() {
     var w = WV.on ? WV.n : Math.floor(missionTime / 40);
-    var base = diffKey === 'hard' ? 11 : diffKey === 'easy' ? 22 : 15;
+    var base = diffKey === 'hard' ? 11 : diffKey === 'easy' ? 30 : 12; /* v7.6.1: Normal ~25% more often, Easy gentler */
     return Math.max(diffKey === 'easy' ? 12 : 6, base - w * (diffKey === 'easy' ? 1 : 1.5)) * rnd(0.85, 1.15);
   }
   function callStrike75() {
     var w = WV.on ? WV.n : 1;
     var n = diffKey === 'easy' ? 1 + (w >= 3 ? 1 : 0) : (diffKey === 'hard' ? 2 : 1) + Math.min(2, Math.floor(w / 2));
-    var warn = diffKey === 'easy' ? 1.5 : 1.35;
+    var warn = diffKey === 'easy' ? 1.8 : 1.35; /* v7.6.1 */
     for (var i = 0; i < n; i++) {
       var a = rnd(0, TAU), dd = i === 0 ? rnd(0, 30) : rnd(50, 150);
       strikes75.push({ x: clamp(boss.x + Math.cos(a) * dd, 30, WW - 30), y: clamp(boss.y + Math.sin(a) * dd, 30, WH - 30), r: 78, t: warn + i * 0.25, warn: warn, boom: 0 });
@@ -4865,14 +4869,14 @@ function OrkWarboss(canvas, opts) {
     if (LS75.hot > 0) { LS75.hot -= dt; boss.hp = Math.min(boss.maxHp, boss.hp + boss.maxHp * 0.04 * dt); }
     // bombardments
     strikeT75 -= dt;
-    if (strikeT75 <= 0) { strikeT75 = strikeInterval75(); if (missionTime > 6 && !(diffKey === 'normal' && WV.on && WV.n < 2)) callStrike75(); /* v7.5.2: Normal bombardments start at wave 2 */ }
+    if (strikeT75 <= 0) { strikeT75 = strikeInterval75(); if (missionTime > 6 && true) callStrike75(); /* v7.6.1: Normal bombardments from wave 1 */ }
     for (var i = strikes75.length - 1; i >= 0; i--) {
       var s = strikes75[i];
       if (s.boom > 0) { s.boom -= dt; if (s.boom <= 0) strikes75.splice(i, 1); continue; }
       s.t -= dt;
       if (s.t <= 0) {
         s.boom = 0.35; seen75.strikeBoom = true;
-        splash(s.x, s.y, s.r, 6 * DF.dmg, 'mar');
+        splash(s.x, s.y, s.r, 6 * DF.dmg * (diffKey === 'easy' ? 0.6 : 1), 'mar'); /* v7.6.1: Easy smaller damage */
         puff(s.x, s.y, 18, '#ffb347'); puff(s.x, s.y, 8, '#555'); sparks(s.x, s.y, 12, '#ffd35a'); addShake(9); sfx.boom();
       }
     }

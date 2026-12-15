@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.6.0",
+  "version": "7.6.1",
   "file": "OrkWarboss.html",
-  "sha256": "5c04b2174bc1073207efbf0863691ba02ebf7c6af58127c6253249054b63a52b",
-  "notes": "v7.6.0: waves wait their turn, breather, WAAAGH screen blast, Stomp, beacons spawn tiered Boyz, beacon healing with risk"
+  "sha256": "f67e814c77c1a32cddaa3e8fbac77d5fee58a85234eb700feb4d5145532ddb7c",
+  "notes": "Normal: ~40% fewer Marines, enemy cap 110 to 60, bombardments ~25% more frequent from wave 1. Easy: ~25% more Marines, gentle bombardments. Hard unchanged."
 }
