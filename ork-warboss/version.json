@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "file": "OrkWarboss.html",
-  "sha256": "55168363663a5214c01276049b6e6a6e120e17d6382ff226c5272ce752725cc6",
-  "notes": "v7: campaign map with 13 missions, mission types (escort, drop-pod storm, bunker smash, timed boss, boss rush), 4 worlds, Battlewagon + Warbike rides, 2-player Big Mek co-op"
+  "sha256": "103c02d474a0506cebde30776b9f3ac1ade3265db9f2e84a9c36c01657017ca3",
+  "notes": "v7.1: auto-detect controller vs keyboard and switch button prompts, controls overlay (F1/Tab, HUD button, pause menu), editable keyboard/controller/P2 bindings with swap and reset, optional HUD button hints. Defaults unchanged; old Mission Codes still work."
 }
