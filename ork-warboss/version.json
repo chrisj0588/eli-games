@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.2.0",
+  "version": "7.3.0",
   "file": "OrkWarboss.html",
-  "sha256": "72ee756048050f4d21d1337cfe3fd7239e3c37a73c6da745b4f2e776bb14d6d7",
-  "notes": "v7.2: beacons are harder to capture (~2x, boyz help, progress holds when you step off) and much harder for Marines to retake once held (fort guards/turret protect it, slow drain, heals when clear), with capture percent and beacon control ring. Enemy counts unchanged."
+  "sha256": "1d872503d985a9450ea799e2b72b77461bfdd7e1c939b0a915c8d16e084ed0f2",
+  "notes": "Waves and final boss wave, brave bonus, Mega ranks, 25s buffs, longer cooldowns with teef recharge, beacon fort art"
 }
