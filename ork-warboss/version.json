@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.3.1",
+  "version": "7.4.0",
   "file": "OrkWarboss.html",
-  "sha256": "002abb9c3c84f9913551673280c5251f6e69b0a9c9654952954479db59172d15",
-  "notes": "HUD fix: WAAAGH meter moved up off ability buttons and recharge labels; objective line no longer runs under wave box"
+  "sha256": "c5f8910bb3204753cb0ada90ed6dcdadbf18e89516a879b9e1da1c52d73707c2",
+  "notes": "Maximum chaos on Normal and Hard: about 3x enemies, faster waves, more elites and mini-bosses, big explosions. Easy unchanged."
 }
