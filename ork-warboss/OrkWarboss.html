@@ -2,7 +2,7 @@
 <style>html,body{margin:0;height:100%;background:#1b1209;overflow:hidden;user-select:none}body{display:flex;align-items:center;justify-content:center}canvas{width:min(100vw,160vh);height:min(62.5vw,100vh);display:block;outline:none;touch-action:none;background:#000}</style></head>
 <body><canvas id="game" tabindex="0"></canvas><script>
 function OrkWarboss(canvas, opts) {
-  var VERSION = '7.4.1'; /* v7.4.1: single version constant; build/publish keep it in sync with version.json */
+  var VERSION = '7.5.0'; /* v7.4.1: single version constant; build/publish keep it in sync with version.json */
   opts = opts || {};
   var W = 960, H = 600, WW = 2400, WH = 1600;
   canvas.width = W; canvas.height = H;
@@ -310,6 +310,7 @@ function OrkWarboss(canvas, opts) {
     if (t.p2) { p2Hurt(dmg); return; }
     if (t.struct) { damageStruct(t, dmg); return; }
     if (t.side === 'mar' && gear && buffs.kustom) dmg *= 1.25;
+    if (t.side === 'mar' && LS75.boost > 0) dmg *= 1.5; /* v7.5 Last Stand damage boost */
     if (t.mBoss && t.kind === 'lib' && t.shield > 0) { t.active = true; dmgToBoss(t, dmg); return; }
     if (t === bunker) { if (!bunker.alive) return; bunker.hp -= dmg; bunker.hurt = 0.12; if (bunker.hp <= 0) killBunker(); return; }
     if (t.isTurret) { if (t.dead) return; t.hp -= dmg; t.hurt = 0.12; if (t.hp <= 0) killTurret(t); return; }
@@ -323,6 +324,8 @@ function OrkWarboss(canvas, opts) {
     if (state !== 'play' || boss.dead) return;
     if (boss.dashT > 0 || boss.inv > 0) return;
     if (gear && buffs.armor) d = d * 0.75;
+    d = d * gazDmgMul75(); /* v7.5 */
+    if (lastStandCheck75(d)) return;
     boss.hp -= d; boss.hurt = 0.2; boss.inv = 0.12; boss.calm = 0;
     sfx.hurt(); addShake(4);
     floater(boss.x, boss.y - 40, '-' + (Math.round(d * 10) / 10), '#ff7a6b', 18);
@@ -345,8 +348,8 @@ function OrkWarboss(canvas, opts) {
       var v = MAR_T[u.type].teef; if (chaos74()) v = Math.round(v * 1.25);
       if (u.type === 'dread') { addShake(14); showBanner('DREADNOUGHT SMASHED!', 'WAAAGH!', '#7dff6b'); sfx.boom(); for (var i = 0; i < 8; i++) pickups.push({ kind: 'teef', x: u.x + rnd(-50, 50), y: u.y + rnd(-50, 50), v: 5, t: 0, life: 25 }); }
       else pickups.push({ kind: 'teef', x: u.x, y: u.y, v: v, t: 0, life: 14 });
-      if (Math.random() < 0.09) pickups.push({ kind: 'grub', x: u.x + 10, y: u.y, v: 6, t: 0, life: 20 });
-      else if (Math.random() < 0.06) pickups.push({ kind: 'medkit', x: u.x + 10, y: u.y, v: 0, t: 0, life: 25 });
+      if (Math.random() < (diffKey === 'easy' ? 0.065 : 0.045)) pickups.push({ kind: 'grub', x: u.x + 10, y: u.y, v: (diffKey === 'easy' ? 4.5 : 3), t: 0, life: 20 });
+      else if (Math.random() < (diffKey === 'easy' ? 0.045 : 0.03)) pickups.push({ kind: 'medkit', x: u.x + 10, y: u.y, v: 0, t: 0, life: 25 });
       else if (Math.random() < 0.06) pickups.push({ kind: 'ammo', x: u.x + 10, y: u.y, v: 0, t: 0, life: 25 });
     } else {
       if (Math.random() < 0.3) floater(u.x, u.y - 20, pick(['Oof!', 'Ow!', 'Boing!']), '#c9ff9a', 14);
@@ -412,7 +415,7 @@ function OrkWarboss(canvas, opts) {
     mBoss = null;
     if (M.mboss && !waveMission()) mBoss = mkBoss(M.mboss[0], M.mboss[1], M.mboss[2]);
     if (M.fortress && mBoss) { mBoss.hp = mBoss.maxHp = Math.round(mBoss.maxHp * 0.7); } /* v6: fortress boss a bit softer */
-    lootT = 22;
+    lootT = 22; resetDanger75();
     var R = mkRng(M.seed * 31 + 7), avoid = [[M.camp[0], M.camp[1]]];
     zones.forEach(function (z) { avoid.push([z.x, z.y]); });
     for (var s2 = 0; s2 < 8; s2++) { var p = freeSpot(R, 160, avoid); pickups.push({ kind: 'scrap', x: p.x, y: p.y, v: 12, t: 0, life: 1e9 }); avoid.push([p.x, p.y]); }
@@ -623,7 +626,7 @@ function OrkWarboss(canvas, opts) {
     if (u.type === 'dread') { updDread(u, dt); return; }
     if (u.mBoss) { updMBossUnit(u, dt); return; }
     if (u.type === 'term' || u.type === 'bike' || u.type === 'devx') { updElite(u, dt); return; }
-    if (u.rt <= 0) { u.rt = 0.35; var sight = u.type === 'assault' ? 330 : MAR_T[u.type].range + 70; u.target = nearestEnemy(u, foes, sight, true); }
+    if (u.rt <= 0) { u.rt = 0.35; var sight = u.type === 'assault' ? 330 : MAR_T[u.type].range + 70; u.target = nearestEnemy(u, foes, sight, true); if (u.type === 'dev') u.target = focusTarget75(u, u.target, sight); }
     var t = u.target; if (t && t.dead) t = u.target = null;
     if (u.aim > 0) {
       u.aim -= dt;
@@ -654,7 +657,7 @@ function OrkWarboss(canvas, opts) {
       }
       var range = MAR_T[u.type].range;
       if (d < range && hasLOS2(u.x, u.y, t.x, t.y)) {
-        if (u.cd <= 0) { u.aim = u.type === 'tac' ? 0.55 : u.type === 'scout' ? 0.6 : 1.1; u.aimAng = ang; return; }
+        if (u.cd <= 0) { u.aim = u.type === 'tac' ? 0.55 : u.type === 'scout' ? 0.6 : 0.95; u.aimAng = ang; if (u.type === 'dev' && t) { u.lx = t.x; u.ly = t.y; } return; }
         if (u.type === 'scout' && d < 170) { steer(u, u.x - Math.cos(ang) * 60, u.y - Math.sin(ang) * 60, u.sp, dt); resolve(u); }
         return;
       }
@@ -1206,7 +1209,7 @@ function OrkWarboss(canvas, opts) {
   function updBoss(I, dt) {
     var b = boss; if (b.dead) return;
     b.klawCd -= dt; b.shootCd -= dt; b.dashCd -= dt; b.inv -= dt; b.hurt -= dt; b.swing -= dt; b.calm += dt;
-    if (b.calm > 6 && b.hp < b.maxHp) b.hp = Math.min(b.maxHp, b.hp + 0.5 * dt);
+    if (b.calm > regenDelay75() && b.hp < b.maxHp) b.hp = Math.min(b.maxHp, b.hp + regenRate75() * dt); /* v7.5: slower regen */
     var mv = Math.hypot(I.mx, I.my), wb = waaaghT > 0 ? 1.6 : 1;
     if (I.faceTo !== undefined) b.face = I.faceTo;
     else if (I.aim !== null) b.face = I.aim;
@@ -1442,7 +1445,7 @@ function OrkWarboss(canvas, opts) {
       } else if (p.kind === 'scrap') {
         if (d < boss.r + 22) { camp.bank += p.v; teef += p.v; sfx.teef(); junk(p.x, p.y, 5); floater(p.x, p.y - 20, '+' + p.v + ' teef!', '#fff4a8', 18); pickups.splice(i, 1); }
       } else if (p.kind === 'medkit') {
-        if (d < boss.r + 20) { boss.hp = Math.min(boss.maxHp, boss.hp + boss.maxHp * 0.4); sfx.heal(); floater(p.x, p.y - 22, 'MEDKIT! +health', '#9bff8a', 18); puff(p.x, p.y, 6, '#9bff8a'); pickups.splice(i, 1); }
+        if (d < boss.r + 20) { boss.hp = Math.min(boss.maxHp, boss.hp + boss.maxHp * (diffKey === 'easy' ? 0.3 : 0.22)); sfx.heal(); floater(p.x, p.y - 22, 'MEDKIT! +health', '#9bff8a', 18); puff(p.x, p.y, 6, '#9bff8a'); pickups.splice(i, 1); }
       } else if (p.kind === 'ammo') {
         if (d < boss.r + 20) { SK.burna.cd = 0; SK.bomb.cd = 0; SK.shoota.cd = 0; addMeter(10); sfx.cap(); floater(p.x, p.y - 22, 'AMMO CRATE! Skills ready!', '#ffe14d', 18); sparks(p.x, p.y, 10, '#ffe27a'); pickups.splice(i, 1); }
       } else if (p.kind === 'gear') {
@@ -1546,7 +1549,7 @@ function OrkWarboss(canvas, opts) {
     for (var i = 0; i < orks.length; i++) updOrk(orks[i], dt, i);
     for (var j = 0; j < marines.length; j++) if (!marines[j].dead) updMar(marines[j], dt);
     wm = Math.min(WM_MAX, wm + 1.0 * (1 + 0.2 * upLvl('meter')) * megaMul('meter') * dt);
-    updLoot(dt); updDeffCd(dt);
+    updLoot(dt); updDeffCd(dt); updDanger75(dt);
     separate(orks.concat(marines, boss.dead ? [] : [boss]), dt);
     updBunker(dt); updStructs(dt); updGates61(dt); updWagon(dt); updP2(dt); updWorld7(dt);
     if (mtype() === 'storm') { stormT += dt; stormSpawnT -= dt; if (stormSpawnT <= 0) { stormSpawnT = Math.max(4.5, 8 - stormT / 20) * DF.spawn * (chaos74() ? (diffKey === 'hard' ? 0.5 : 0.6) : 1); spawnSquad(null, true); } } updBeamsFx(dt); updBullets(dt); updSkills(dt); updPods(dt); updZones(dt); updPickups(dt);
@@ -1903,9 +1906,9 @@ function OrkWarboss(canvas, opts) {
   function updLoot(dt) {
     lootT -= dt;
     if (lootT <= 0) {
-      lootT = 26;
+      lootT = diffKey === 'easy' ? 33 : 40;
       var crates = pickups.filter(function (p) { return p.kind === 'medkit' || p.kind === 'ammo'; }).length;
-      if (crates < 3) { var p = freeSpot(Math.random, 300, [[boss.x, boss.y]]); pickups.push({ kind: Math.random() < 0.5 ? 'medkit' : 'ammo', x: p.x, y: p.y, v: 0, t: 0, life: 70 }); }
+      if (crates < 3) { var p = freeSpot(Math.random, 300, [[boss.x, boss.y]]); pickups.push({ kind: Math.random() < (diffKey === 'easy' ? 0.4 : 0.3) ? 'medkit' : 'ammo', x: p.x, y: p.y, v: 0, t: 0, life: 70 }); }
     }
   }
   function drawMBoss(u) {
@@ -2290,7 +2293,7 @@ function OrkWarboss(canvas, opts) {
     if (u.aim > 0) {
       var len = u.type === 'dev' ? 420 : u.type === 'scout' ? 340 : 280, k = u.type === 'dev' ? 1 - u.aim / 1.1 : 1 - u.aim / 0.6;
       ctx.save(); ctx.globalAlpha = 0.35 + k * 0.5;
-      if (u.type === 'dev') { line(u.x, u.y, u.x + Math.cos(u.aimAng) * len, u.y + Math.sin(u.aimAng) * len, 'rgba(255,60,40,0.9)', 2 + k * 6); }
+      if (u.type === 'dev') { line(u.x, u.y, u.x + Math.cos(u.aimAng) * len, u.y + Math.sin(u.aimAng) * len, 'rgba(255,60,40,0.9)', 2 + k * 6); if (u.lx !== undefined) { circ(u.lx, u.ly, 7 + Math.sin(now * 18) * 2, 'rgba(255,40,30,0.9)', '#fff', 1.5); laserSeen75 = true; } }
       else { ctx.setLineDash([8, 8]); line(u.x, u.y, u.x + Math.cos(u.aimAng) * len, u.y + Math.sin(u.aimAng) * len, 'rgba(255,70,50,0.9)', 2); ctx.setLineDash([]); }
       ctx.restore();
     }
@@ -2476,7 +2479,7 @@ function OrkWarboss(canvas, opts) {
     parts.forEach(function (p) { if (vis(p)) drawPart(p); });
     drawSkillFxOver();
     drawZaps(); drawChopFx();
-    drawP2(); drawBushes(true);
+    drawDangerWorld75(); drawP2(); drawBushes(true);
     if (cmd) {
       var mcol = cmd.marker === 'attack' ? '#ff5a3a' : '#6dff4a', mxx = cmd.x, myy = cmd.y;
       if (cmd.kind === 'attack' && cmd.target) { mxx = cmd.target.x; myy = cmd.target.y; }
@@ -2493,6 +2496,7 @@ function OrkWarboss(canvas, opts) {
     // offscreen marker for nearest objective
     drawObjArrow(); drawAlertArrow();
     if (boss.hurt > 0) { ctx.save(); ctx.globalAlpha = boss.hurt * 1.5; ctx.strokeStyle = '#ff3a2a'; ctx.lineWidth = 24; ctx.strokeRect(0, 0, W, H); ctx.restore(); }
+    if (state === 'play') drawDangerScreen75();
     if (state !== 'shop') { drawHUD(); drawBossBar(); }
     if (banner && !paused && !overlayOpen && state === 'play') {
       var k = banner.t / banner.dur, a = k < 0.1 ? k * 10 : k > 0.8 ? (1 - k) * 5 : 1, sc = 1 + (k < 0.1 ? (0.1 - k) * 4 : 0);
@@ -3113,7 +3117,7 @@ function OrkWarboss(canvas, opts) {
 
   // ---------- elite enemies ----------
   function updElite(u, dt) {
-    if (u.rt <= 0) { u.rt = 0.3; u.target = nearestEnemy(u, foes, u.type === 'devx' ? 620 : 480, true); }
+    if (u.rt <= 0) { u.rt = 0.3; u.target = nearestEnemy(u, foes, u.type === 'devx' ? 620 : 480, true); if (u.type === 'devx') u.target = focusTarget75(u, u.target, 620); }
     var t = u.target; if (t && t.dead) t = u.target = null;
     if (u.type === 'term') {
       if (u.aim > 0) { u.aim -= dt; if (u.aim <= 0) { var R = 95;
@@ -3845,6 +3849,7 @@ function OrkWarboss(canvas, opts) {
   function rideHurt(d) {
     if (!ride || !ride.on) return;
     if (gear && buffs.armor) d *= 0.75;
+    d *= gazDmgMul75();
     ride.hp -= d; sparks(ride.x + rnd(-20, 20), ride.y + rnd(-20, 20), 3, '#ffd27a');
     if (ride.hp <= 0) { ride.hp = 0; exitRide(true); }
   }
@@ -4009,6 +4014,7 @@ function OrkWarboss(canvas, opts) {
   function p2Hurt(d) {
     if (!p2.on || p2.down || p2.inv > 0 || state !== 'play') return;
     if (gear && buffs.armor) d *= 0.75;
+    d *= gazDmgMul75();
     p2.hp -= d; p2.hurt = 0.2; p2.inv = 0.25;
     if (p2.hp <= 0) { p2.hp = 0; p2.down = true; p2.downT = 6; puff(p2.x, p2.y, 14); floater(p2.x, p2.y - 40, 'Big Mek is dizzy! Back soon...', '#9fd3ff', 15); }
   }
@@ -4206,7 +4212,7 @@ function OrkWarboss(canvas, opts) {
   function upRaw(k) { return camp.up[k] || 0; }
   upLvl = function (k) { return Math.min(camp.up[k] || 0, UP_MAX[k]); };
   function megaRank(k) { return Math.min(MEGA_EFF, Math.max(0, (camp.up[k] || 0) - UP_MAX[k])); }
-  function megaMul(k) { return 1 + 0.04 * megaRank(k); }
+  function megaMul(k) { return 1 + (k === 'hp' ? (diffKey === 'easy' ? 0.03 : 0.02) : 0.04) * megaRank(k); } /* v7.5: Mega health ranks give about half (Easy 3/4) */
   function megaCost(U) { var r = Math.max(0, upRaw(U.k) - U.max); return Math.min(250, Math.round(U.cost[U.max - 1] * Math.pow(1.5, r + 1))); }
   cdMul = function () { return (1 - 0.12 * upLvl('cdr')) * Math.max(0.8, 1 - 0.03 * megaRank('cdr')); };
   boyCap = function () { return DF.cap + 2 * upLvl('boyz') + Math.floor(megaRank('boyz') / 2); };
@@ -4723,6 +4729,99 @@ function OrkWarboss(canvas, opts) {
     raf = requestAnimationFrame(loop);
   }
   raf = requestAnimationFrame(loop);
+  // ======================= v7.5: danger - harder hits, focus fire, bombardments, Last Stand =======================
+  function gazDmgMul75() { return diffKey === 'easy' ? 1.5 : 2; }
+  function regenDelay75() { return diffKey === 'easy' ? 8 : 10; }
+  function regenRate75() { return diffKey === 'easy' ? 0.375 : 0.25; }
+  var LS75 = { used: false, inv: 0, boost: 0, hot: 0 }, strikes75 = [], strikeT75 = 12, heartT75 = 0, laserSeen75 = false;
+  var seen75 = { laser: false, strike: false, danger: false, lastStand: false, strikeBoom: false };
+  function resetDanger75() { LS75 = { used: false, inv: 0, boost: 0, hot: 0 }; strikes75 = []; strikeT75 = diffKey === 'hard' ? 9 : diffKey === 'easy' ? 18 : 13; heartT75 = 0; }
+  function focusTarget75(u, cur, range) {
+    var best = null, bd = 1e9;
+    [boss, (p2.on && !p2.down) ? p2 : null].forEach(function (g) {
+      if (!g || g.dead) return;
+      var d = Math.hypot(g.x - u.x, g.y - u.y);
+      if (d < range + 60 && d < bd && hasLOS(u.x, u.y, g.x, g.y)) { bd = d; best = g; }
+    });
+    return best || cur;
+  }
+  function lastStandCheck75(d) {
+    if (LS75.used || boss.hp - d >= boss.maxHp * 0.15) return false;
+    LS75.used = true; LS75.inv = 2; LS75.boost = 7; LS75.hot = 6; seen75.lastStand = true;
+    boss.hp = Math.max(boss.hp - d, boss.maxHp * 0.15); boss.hurt = 0.2; boss.calm = 0;
+    boss.inv = Math.max(boss.inv, 2);
+    showBanner('LAST STAND WAAAGH!', 'Invincible for 2 seconds! Hit harder and heal up!', '#ffd23a', 2.6);
+    sfx.bigboom(); addShake(10); puff(boss.x, boss.y, 18, '#ffe14d');
+    return true;
+  }
+  function strikeInterval75() {
+    var w = WV.on ? WV.n : Math.floor(missionTime / 40);
+    var base = diffKey === 'hard' ? 11 : diffKey === 'easy' ? 22 : 15;
+    return Math.max(diffKey === 'easy' ? 12 : 6, base - w * (diffKey === 'easy' ? 1 : 1.5)) * rnd(0.85, 1.15);
+  }
+  function callStrike75() {
+    var w = WV.on ? WV.n : 1;
+    var n = diffKey === 'easy' ? 1 + (w >= 3 ? 1 : 0) : (diffKey === 'hard' ? 2 : 1) + Math.min(2, Math.floor(w / 2));
+    var warn = diffKey === 'easy' ? 1.5 : 1.35;
+    for (var i = 0; i < n; i++) {
+      var a = rnd(0, TAU), dd = i === 0 ? rnd(0, 30) : rnd(50, 150);
+      strikes75.push({ x: clamp(boss.x + Math.cos(a) * dd, 30, WW - 30), y: clamp(boss.y + Math.sin(a) * dd, 30, WH - 30), r: 78, t: warn + i * 0.25, warn: warn, boom: 0 });
+    }
+    seen75.strike = true;
+    floater(boss.x, boss.y - 80, 'INCOMING! Dodge da red circles!', '#ff6b4a', 16);
+  }
+  function updDanger75(dt) {
+    if (state !== 'play' || boss.dead) return;
+    if (LS75.inv > 0) LS75.inv -= dt;
+    if (LS75.boost > 0) LS75.boost -= dt;
+    if (LS75.hot > 0) { LS75.hot -= dt; boss.hp = Math.min(boss.maxHp, boss.hp + boss.maxHp * 0.04 * dt); }
+    // bombardments
+    strikeT75 -= dt;
+    if (strikeT75 <= 0) { strikeT75 = strikeInterval75(); if (missionTime > 6) callStrike75(); }
+    for (var i = strikes75.length - 1; i >= 0; i--) {
+      var s = strikes75[i];
+      if (s.boom > 0) { s.boom -= dt; if (s.boom <= 0) strikes75.splice(i, 1); continue; }
+      s.t -= dt;
+      if (s.t <= 0) {
+        s.boom = 0.35; seen75.strikeBoom = true;
+        splash(s.x, s.y, s.r, 6 * DF.dmg, 'mar');
+        puff(s.x, s.y, 18, '#ffb347'); puff(s.x, s.y, 8, '#555'); sparks(s.x, s.y, 12, '#ffd35a'); addShake(9); sfx.boom();
+      }
+    }
+    // heartbeat when low
+    if (boss.hp < boss.maxHp * 0.3) {
+      seen75.danger = true; heartT75 -= dt;
+      if (heartT75 <= 0) { heartT75 = 0.9; tone(70, 0.12, 'sine', 0.16, -20); tone(62, 0.14, 'sine', 0.13, -18, 0.17); }
+    }
+    if (laserSeen75) seen75.laser = true;
+  }
+  function drawDangerWorld75() {
+    strikes75.forEach(function (s) {
+      if (s.boom > 0) { ctx.save(); ctx.globalAlpha = s.boom / 0.35; circ(s.x, s.y, s.r * (1.2 - s.boom), 'rgba(255,170,50,0.55)', '#fff2a8', 4); ctx.restore(); return; }
+      var k = 1 - s.t / s.warn, blink = Math.sin(now * 16) > 0;
+      circ(s.x, s.y, s.r, 'rgba(255,40,30,' + (0.14 + k * 0.2) + ')', blink ? '#ff3a2a' : '#ffd23a', 4);
+      circ(s.x, s.y, s.r * Math.max(0.05, k), null, 'rgba(255,230,120,0.95)', 3);
+      line(s.x - 12, s.y, s.x + 12, s.y, '#fff', 2); line(s.x, s.y - 12, s.x, s.y + 12, '#fff', 2);
+    });
+    marines.forEach(function (m) {
+      if (!m.mBoss || m.dead) return;
+      var aiming = (m.st === 'slam' || m.st === 'aim' || m.st === 'beam');
+      if (!aiming || boss.dead) return;
+      laserSeen75 = true;
+      ctx.save(); ctx.setLineDash([10, 8]); line(m.x, m.y, boss.x, boss.y, 'rgba(255,50,40,0.75)', 2); ctx.setLineDash([]);
+      circ(boss.x, boss.y, 9 + Math.sin(now * 18) * 2, 'rgba(255,40,30,0.85)', '#fff', 1.5); ctx.restore();
+    });
+    if (LS75.inv > 0 && !boss.dead) { circ(boss.x, boss.y, boss.r + 14, null, 'rgba(255,225,80,0.9)', 4); }
+  }
+  function drawDangerScreen75() {
+    if (boss.dead || boss.hp >= boss.maxHp * 0.3) return;
+    var pulse = 0.35 + 0.3 * (0.5 + 0.5 * Math.sin(now * 7));
+    var g = ctx.createRadialGradient(W / 2, H / 2, H * 0.42, W / 2, H / 2, H * 0.78);
+    g.addColorStop(0, 'rgba(255,0,0,0)'); g.addColorStop(1, 'rgba(220,20,10,' + pulse.toFixed(3) + ')');
+    ctx.save(); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H); ctx.restore();
+    if (LS75.boost > 0) text('LAST STAND WAAAGH!', W / 2, H - 70, 22, '#ffd23a', 'center', '#000');
+  }
+
   return {
     destroy: function () {
       running = false; cancelAnimationFrame(raf);
@@ -4733,12 +4832,13 @@ function OrkWarboss(canvas, opts) {
       try { if (ac) ac.close(); } catch (e) {}
     },
     step: function (sec) { var n = Math.round(sec * 60); for (var i = 0; i < n; i++) { update(1 / 60); if (state !== 'play') break; } render(); },
-    debug: function () { return { wave: { on: WV.on, total: WV.total, n: WV.n, cd: Math.round(WV.cd), final: WV.finalSpawned, aliveFinal: WV.finalSpawned ? waveEnemiesAlive(WV.total) : null, brave: braveReady(), bonus: WV.bonus, log: WV.log }, v71: { dev: lastDev, dev2: lastDev2, overlay: overlayOpen, state: state, paused: paused, tab: ctl.tab, sel: ctl.sel, capture: ctl.capture, hints: settings.hints, binds: JSON.parse(JSON.stringify(binds)), toast: devToast ? devToast.text : null, ret: ctlReturn }, v7: { mapSel: mapSel, type: state === 'play' ? mtype() : null, world: state === 'play' ? worldId() : null, wagon: wagon ? { x: Math.round(wagon.x), y: Math.round(wagon.y), hp: Math.round(wagon.hp), i: wagon.i, dead: wagon.dead } : null, stormT: Math.round(stormT), ride: ride ? { kind: ride.kind, on: ride.on, dead: ride.dead, hp: Math.round(ride.hp), t: Math.round(ride.t), x: Math.round(ride.x), y: Math.round(ride.y) } : null, rideSpot: rideSpot ? { kind: rideSpot.kind, x: Math.round(rideSpot.x), y: Math.round(rideSpot.y), used: rideSpot.used } : null, p2: { on: p2.on, x: Math.round(p2.x), y: Math.round(p2.y), hp: Math.round(p2.hp), down: p2.down }, fires: fires.length, bushes: bushes.length, trees: walls.filter(function (w) { return w.tree; }).length, rushBeaten: rushBeaten, rushIdx: rushIdx, gates: structs.filter(function (q) { return q.kind === 'gate'; }).map(function (q) { return [!!q.open, q.dead]; }) }, structs: structs.map(function (q) { return [q.kind, q.label, Math.round(q.hp), q.dead, !!q.open, Math.ceil(q.gt || 0)]; }), inside: typeof insideBunkerCount === 'function' ? insideBunkerCount() : -1, buffs: buffs, chop: { cd: Math.round(CH.cd * 10) / 10, uses: skillStats.chops || 0 }, trophies: trophyMask(), mtypes: marines.map(function (m) { return m.type; }).join(','), chests: pickups.filter(function (p) { return p.kind === 'chest'; }).length, gearDrops: pickups.filter(function (p) { return p.kind === 'gear'; }).map(function (p) { return p.gear; }), nextR: nextR, reinfLog: reinfLog, deffCd: Math.ceil(deffCd), meter: Math.round(wm), bank: camp.bank, up: camp.up, bossMax: boss.maxHp, mBoss: mBoss ? { kind: mBoss.kind, hp: Math.round(mBoss.hp), max: mBoss.maxHp, dead: !!mBoss.dead, st: mBoss.st, active: mBoss.active, x: Math.round(mBoss.x), y: Math.round(mBoss.y) } : null, otypes: orks.map(function (o) { return o.type; }).join(','), codeTests: codeSelfTest(), skills: { burna: { cd: Math.round(SK.burna.cd * 10) / 10, t: Math.round(SK.burna.t * 100) / 100 }, bomb: { cd: Math.round(SK.bomb.cd * 10) / 10, flying: bombs.length }, shoota: { cd: Math.round(SK.shoota.cd * 10) / 10, t: Math.round(SK.shoota.t * 100) / 100 }, booms: skillStats.booms, burns: skillStats.burns, shots: skillStats.shots, bombs: skillStats.bombs }, spawnLog: spawnLog, cat: { st: cat.st, cd: Math.round(cat.cd), z: cat.z ? cat.z.name : null, beaten: cat.beaten, eta: counterEta() }, holdT: holdT, holdPaused: holdPaused, save: loadSave(), storageOK: storageOK, code: lastCode, titleMode: titleMode, saveMsg: saveMsg, walls: walls.map(function (w) { return [w.x, w.y, w.w, w.h]; }), water: water.map(function (w) { return [w.x, w.y, w.w, w.h]; }), pickups: pickups.map(function (p) { return [p.kind, Math.round(p.x), Math.round(p.y)]; }), marines: marines.length, mpos: marines.map(function (m) { return [Math.round(m.x), Math.round(m.y), Math.round(m.hp * 10) / 10]; }), kills: stats.kills, cam: { x: Math.round(cam.x), y: Math.round(cam.y) }, cmd: cmd ? { kind: cmd.kind, x: Math.round(cmd.x), y: Math.round(cmd.y), path: (cmd.path || []).map(function (q) { return [Math.round(q.x), Math.round(q.y)]; }) } : null, boss: { x: Math.round(boss.x), y: Math.round(boss.y) }, hold: Math.round(holdT), state: state, mission: missionIdx, hp: boss.hp, teef: teef, orks: orks.length, marines: marines.length, zones: zones.map(function (z) { return z.owner + ':' + z.prog.toFixed(2); }).join(','), forts: zones.map(function (z) { return z.fort ? { tur: z.fort.tur.dead ? 'dead' : Math.round(z.fort.tur.hp), gar: z.fort.gar.map(function (g) { return g && !g.dead ? 1 : 0; }).join('') } : null; }), bunker: bunker ? bunker.hp : null, dread: dread ? (dread.dead ? 'dead' : dread.hp) : null, t: Math.round(missionTime), fps: Math.round(fps), stats: stats, diff: diffKey, buffT: JSON.parse(JSON.stringify(buffT)), rc: RC.msg }; },
+    debug: function () { return { d75: { seen: seen75, ls: LS75, strikes: strikes75.length, hp: Math.round(boss.hp * 10) / 10, max: boss.maxHp },  wave: { on: WV.on, total: WV.total, n: WV.n, cd: Math.round(WV.cd), final: WV.finalSpawned, aliveFinal: WV.finalSpawned ? waveEnemiesAlive(WV.total) : null, brave: braveReady(), bonus: WV.bonus, log: WV.log }, v71: { dev: lastDev, dev2: lastDev2, overlay: overlayOpen, state: state, paused: paused, tab: ctl.tab, sel: ctl.sel, capture: ctl.capture, hints: settings.hints, binds: JSON.parse(JSON.stringify(binds)), toast: devToast ? devToast.text : null, ret: ctlReturn }, v7: { mapSel: mapSel, type: state === 'play' ? mtype() : null, world: state === 'play' ? worldId() : null, wagon: wagon ? { x: Math.round(wagon.x), y: Math.round(wagon.y), hp: Math.round(wagon.hp), i: wagon.i, dead: wagon.dead } : null, stormT: Math.round(stormT), ride: ride ? { kind: ride.kind, on: ride.on, dead: ride.dead, hp: Math.round(ride.hp), t: Math.round(ride.t), x: Math.round(ride.x), y: Math.round(ride.y) } : null, rideSpot: rideSpot ? { kind: rideSpot.kind, x: Math.round(rideSpot.x), y: Math.round(rideSpot.y), used: rideSpot.used } : null, p2: { on: p2.on, x: Math.round(p2.x), y: Math.round(p2.y), hp: Math.round(p2.hp), down: p2.down }, fires: fires.length, bushes: bushes.length, trees: walls.filter(function (w) { return w.tree; }).length, rushBeaten: rushBeaten, rushIdx: rushIdx, gates: structs.filter(function (q) { return q.kind === 'gate'; }).map(function (q) { return [!!q.open, q.dead]; }) }, structs: structs.map(function (q) { return [q.kind, q.label, Math.round(q.hp), q.dead, !!q.open, Math.ceil(q.gt || 0)]; }), inside: typeof insideBunkerCount === 'function' ? insideBunkerCount() : -1, buffs: buffs, chop: { cd: Math.round(CH.cd * 10) / 10, uses: skillStats.chops || 0 }, trophies: trophyMask(), mtypes: marines.map(function (m) { return m.type; }).join(','), chests: pickups.filter(function (p) { return p.kind === 'chest'; }).length, gearDrops: pickups.filter(function (p) { return p.kind === 'gear'; }).map(function (p) { return p.gear; }), nextR: nextR, reinfLog: reinfLog, deffCd: Math.ceil(deffCd), meter: Math.round(wm), bank: camp.bank, up: camp.up, bossMax: boss.maxHp, mBoss: mBoss ? { kind: mBoss.kind, hp: Math.round(mBoss.hp), max: mBoss.maxHp, dead: !!mBoss.dead, st: mBoss.st, active: mBoss.active, x: Math.round(mBoss.x), y: Math.round(mBoss.y) } : null, otypes: orks.map(function (o) { return o.type; }).join(','), codeTests: codeSelfTest(), skills: { burna: { cd: Math.round(SK.burna.cd * 10) / 10, t: Math.round(SK.burna.t * 100) / 100 }, bomb: { cd: Math.round(SK.bomb.cd * 10) / 10, flying: bombs.length }, shoota: { cd: Math.round(SK.shoota.cd * 10) / 10, t: Math.round(SK.shoota.t * 100) / 100 }, booms: skillStats.booms, burns: skillStats.burns, shots: skillStats.shots, bombs: skillStats.bombs }, spawnLog: spawnLog, cat: { st: cat.st, cd: Math.round(cat.cd), z: cat.z ? cat.z.name : null, beaten: cat.beaten, eta: counterEta() }, holdT: holdT, holdPaused: holdPaused, save: loadSave(), storageOK: storageOK, code: lastCode, titleMode: titleMode, saveMsg: saveMsg, walls: walls.map(function (w) { return [w.x, w.y, w.w, w.h]; }), water: water.map(function (w) { return [w.x, w.y, w.w, w.h]; }), pickups: pickups.map(function (p) { return [p.kind, Math.round(p.x), Math.round(p.y)]; }), marines: marines.length, mpos: marines.map(function (m) { return [Math.round(m.x), Math.round(m.y), Math.round(m.hp * 10) / 10]; }), kills: stats.kills, cam: { x: Math.round(cam.x), y: Math.round(cam.y) }, cmd: cmd ? { kind: cmd.kind, x: Math.round(cmd.x), y: Math.round(cmd.y), path: (cmd.path || []).map(function (q) { return [Math.round(q.x), Math.round(q.y)]; }) } : null, boss: { x: Math.round(boss.x), y: Math.round(boss.y) }, hold: Math.round(holdT), state: state, mission: missionIdx, hp: boss.hp, teef: teef, orks: orks.length, marines: marines.length, zones: zones.map(function (z) { return z.owner + ':' + z.prog.toFixed(2); }).join(','), forts: zones.map(function (z) { return z.fort ? { tur: z.fort.tur.dead ? 'dead' : Math.round(z.fort.tur.hp), gar: z.fort.gar.map(function (g) { return g && !g.dead ? 1 : 0; }).join('') } : null; }), bunker: bunker ? bunker.hp : null, dread: dread ? (dread.dead ? 'dead' : dread.hp) : null, t: Math.round(missionTime), fps: Math.round(fps), stats: stats, diff: diffKey, buffT: JSON.parse(JSON.stringify(buffT)), rc: RC.msg }; },
     cheat: function (o) { o = o || {}; if (o.capture !== undefined) { var cz = zones[o.capture]; cz.owner = 'ork'; cz.prog = 1; buildFort(cz); } if (o.counter) { cat.cd = 0; } if (o.lose !== undefined) { var lz = zones[o.lose]; lz.prog = 0; lz.owner = 'none'; collapseFort(lz); } if (o.tp) { boss.x = o.tp[0]; boss.y = o.tp[1]; cam.x = clamp(boss.x - W / 2, 0, WW - W); cam.y = clamp(boss.y - H / 2, 0, WH - H); } if (o.holdT !== undefined) holdT = o.holdT; if (o.diff) setDiff(o.diff); if (o.start !== undefined) startGame(o.start); if (o.autoplay !== undefined) autoplay = o.autoplay; if (o.sloppy !== undefined) bot.sloppy = o.sloppy; if (o.teef) teef += o.teef; if (o.mute !== undefined) muted = o.mute; if (o.skillsReady) { SK.burna.cd = 0; SK.bomb.cd = 0; SK.shoota.cd = 0; } if (o.heal) boss.hp = boss.maxHp; if (o.win) { recordWin(); openShop(missionIdx >= MISSIONS.length - 1 ? 'victory' : 'next'); } if (o.bank !== undefined) { camp.bank = o.bank; storeCamp(); } if (o.meter !== undefined) wm = o.meter; if (o.killDeff) { orks.forEach(function (u) { if (u.type === 'deff') u.dead = true; }); orks = orks.filter(function (u) { return !u.dead; }); } if (o.hurt) boss.hp = Math.max(1, boss.hp - o.hurt);
       if (o.loot === 'show') { pickups.push({ kind: 'medkit', x: boss.x + 90, y: boss.y + 40, v: 0, t: 0, life: 70 }); pickups.push({ kind: 'ammo', x: boss.x + 150, y: boss.y + 40, v: 0, t: 0, life: 70 }); }
       else if (o.loot) { pickups.push({ kind: o.loot, x: boss.x, y: boss.y, v: 0, t: 0, life: 70 }); }
       if (o.spawnElite) { var es = mkSquad('attack', { x: boss.x, y: boss.y }, null); mkMarine(o.spawnElite, boss.x + 150, boss.y, es); } if (o.gearDrop) pickups.push({ kind: 'gear', gear: o.gearDrop, x: boss.x + 30, y: boss.y, v: 0, t: 0, life: 60 }); if (o.chest) dropChest(boss.x + 40, boss.y); if (o.hurtStruct) structs.forEach(function (q) { if (!q.dead && (!o.structKind || q.kind === o.structKind)) damageStruct(q, o.hurtStruct); });
       if (o.map) openMap(); if (o.joinP2) joinP2(); if (o.ride !== undefined) toggleRide(); if (o.stormT !== undefined) stormT = o.stormT; if (o.wagonHp !== undefined && wagon) wagon.hp = o.wagonHp; if (o.wagonTo !== undefined && wagon) { wagon.i = o.wagonTo; } if (o.hurtBoss && mBoss) damage(mBoss, o.hurtBoss); if (o.boss) { if (mBoss) { mBoss.active = true; } } return true; }
   };
+
 }
 var game = OrkWarboss(document.getElementById('game'), { keyTarget: window }); window.__game = game; document.getElementById('game').focus();</script></body></html>

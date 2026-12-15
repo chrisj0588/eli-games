@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.4.1",
+  "version": "7.5.0",
   "file": "OrkWarboss.html",
-  "sha256": "aa55fd6dcf52bc15540c23f43facc1f9061d14c8276a2972d7163d9254bbb75f",
-  "notes": "Title screen shows the game version (bottom right), pause menu shows it too; one VERSION constant kept in sync with version.json."
+  "sha256": "46511bfefff7c656783fdf8ba20f6f28996eaf4451c41ac901e3f05209f458bd",
+  "notes": "Danger update: Marines hit Gaz about 2x harder, slower regen, Devastators and bosses focus Gaz with laser warnings, dodgeable bombardments, red danger edges and heartbeat, Last Stand WAAAGH comeback, fewer and smaller heals."
 }
