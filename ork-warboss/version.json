@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.4.0",
+  "version": "7.4.1",
   "file": "OrkWarboss.html",
-  "sha256": "c5f8910bb3204753cb0ada90ed6dcdadbf18e89516a879b9e1da1c52d73707c2",
-  "notes": "Maximum chaos on Normal and Hard: about 3x enemies, faster waves, more elites and mini-bosses, big explosions. Easy unchanged."
+  "sha256": "aa55fd6dcf52bc15540c23f43facc1f9061d14c8276a2972d7163d9254bbb75f",
+  "notes": "Title screen shows the game version (bottom right), pause menu shows it too; one VERSION constant kept in sync with version.json."
 }

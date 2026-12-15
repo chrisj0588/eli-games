@@ -2,6 +2,7 @@
 <style>html,body{margin:0;height:100%;background:#1b1209;overflow:hidden;user-select:none}body{display:flex;align-items:center;justify-content:center}canvas{width:min(100vw,160vh);height:min(62.5vw,100vh);display:block;outline:none;touch-action:none;background:#000}</style></head>
 <body><canvas id="game" tabindex="0"></canvas><script>
 function OrkWarboss(canvas, opts) {
+  var VERSION = '7.4.1'; /* v7.4.1: single version constant; build/publish keep it in sync with version.json */
   opts = opts || {};
   var W = 960, H = 600, WW = 2400, WH = 1600;
   canvas.width = W; canvas.height = H;
@@ -2629,6 +2630,7 @@ function OrkWarboss(canvas, opts) {
     btn(W / 2 - 110, 386, 220, 52, 'Title Screen', function () { state = 'title'; paused = false; });
     btn(W / 2 - 230, 454, 220, 46, '📋 Show Controls', function () { overlayDev = lastDev === 'pad' ? 'pad' : 'kb'; openOverlay('pause'); }, { size: 18, col: '#9fd3ff' });
     btn(W / 2 + 10, 454, 220, 46, '🎮 Edit Controls', function () { openControls('pause'); }, { size: 18, col: '#ffd27a' });
+    text('Version ' + VERSION, W / 2, H - 16, 13, 'rgba(255,225,77,0.9)', 'center', '#000');
   }
   function drawOver() {
     overlay(0.6);
@@ -2715,6 +2717,8 @@ function OrkWarboss(canvas, opts) {
     text(st + (prog && sv.diff ? '   •   Saved difficulty: ' + DIFFS[sv.diff].name : ''), W / 2, 566, 13, storageOK ? '#b6ff8f' : '#ffd27a', 'center', '#000');
     btn(W - 52, 10, 42, 32, muted ? '🔇' : '🔊', function () { muted = !muted; }, { size: 15 });
     btn(10, 10, 130, 32, '🎮 Controls', function () { openControls('title'); }, { size: 14, col: '#9fd3ff' });
+    ctx.save(); ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(W - 150, H - 26, 144, 22); ctx.restore();
+    text('Version ' + VERSION, W - 12, H - 15, 15, '#ffe14d', 'right', '#000'); /* v7.4.1 */
     if (pad.note > 0) text('🎮 Controller connected! Press A to start', W / 2, 580, 14, '#fff', 'center', '#000');
     else text('Using a controller? Press any button on it once.', W / 2, 580, 13, 'rgba(255,255,255,0.75)', 'center', '#000');
     if (banner && state === 'title') { ctx.save(); ctx.globalAlpha = Math.min(1, (banner.dur - banner.t) * 2); text(banner.text, W / 2, 250, 40, banner.col, 'center', '#1a0d00'); ctx.restore(); }
