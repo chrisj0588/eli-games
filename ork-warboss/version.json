@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "6.0.0",
+  "version": "6.1.0",
   "file": "OrkWarboss.html",
-  "sha256": "8e50d668cee454b64047ed923cb8b1c91d5d4a7eed3cfd2909228d6b84a17651",
-  "notes": "v6: 8 missions; new bosses Battle Tank, Jump-pack Captain, Librarian; Terminators, Bikers, Devastators; walled bunkers and Space Marine fortress; Big Choppa ground-pound (R / L3 / D-pad Up); trophies + Trophy Room; teef chests and gear drops; Ork sounds"
+  "sha256": "34605d6bc3f0293aec126429f5b2e8badb549d1cc5aa0d1c76285bf6c13d117a",
+  "notes": "Gates auto-open on a timer"
 }
