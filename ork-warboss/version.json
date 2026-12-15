@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "6.1.0",
+  "version": "7.0.0",
   "file": "OrkWarboss.html",
-  "sha256": "34605d6bc3f0293aec126429f5b2e8badb549d1cc5aa0d1c76285bf6c13d117a",
-  "notes": "Gates auto-open on a timer"
+  "sha256": "55168363663a5214c01276049b6e6a6e120e17d6382ff226c5272ce752725cc6",
+  "notes": "v7: campaign map with 13 missions, mission types (escort, drop-pod storm, bunker smash, timed boss, boss rush), 4 worlds, Battlewagon + Warbike rides, 2-player Big Mek co-op"
 }
