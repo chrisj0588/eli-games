@@ -2037,7 +2037,7 @@ function OrkWarboss(canvas, opts) {
   function drawMeter() {
     if (state !== 'play') return;
     if (!nextR) nextR = pickNextR();
-    var x = 12, y = H - 54 - 12 - 74, w = 178, h = 66;
+    var x = 12, y = H - 54 - 12 - 74 - 22, w = 178, h = 66; /* v7.3.1: moved up 22 so it clears key badges + recharge-cost labels */
     var full = capUsed() >= boyCap();
     rr(x, y, w, h, 9, 'rgba(25,15,5,0.8)', '#7dff6b', 2);
     text('WAAAGH! METER ' + Math.floor(wm) + '%', x + w / 2, y + 11, 11, '#b6ff8f', 'center', '#000');
@@ -2554,10 +2554,16 @@ function OrkWarboss(canvas, opts) {
     if (dread) obj += dread.dead ? '  •  Dreadnought: SMASHED ✓' : '  •  Dreadnought: STOMPING';
     if (mBoss) obj += mBoss.dead ? '  •  Boss: SMASHED ✓' : '  •  Boss: ' + mBoss.name;
     if (structs.length) { var gl = structsLeft('gate'), tl = structsLeft('tower'), kl = structsLeft('keep'); obj += '  •  Gates left: ' + gl + '  Towers: ' + tl + (structs.some(function (q) { return q.kind === 'keep'; }) ? '  Keep: ' + (kl ? 'STANDING' : 'SMASHED ✓') : ''); }
-    rr(8, 52, 560, 44, 8, 'rgba(25,15,5,0.55)');
-    text('Mission ' + (missionIdx + 1) + ': ' + M.name, 18, 64, 15, '#ffe14d', 'left', '#000');
+    rr(8, 52, (WV.on || mtype() === 'storm' || mtype() === 'timedboss') ? 318 : 560, 44, 8, 'rgba(25,15,5,0.55)');
+    var fitW731 = (WV.on || mtype() === 'storm' || mtype() === 'timedboss') ? 300 : 540;
+    var mt731 = 'Mission ' + (missionIdx + 1) + ': ' + M.name, ms731 = 15;
+    while (ms731 > 9) { ctx.font = 'bold ' + ms731 + 'px "Trebuchet MS", Verdana, Arial, sans-serif'; if (ctx.measureText(mt731).width <= fitW731) break; ms731--; }
+    text(mt731, 18, 64, ms731, '#ffe14d', 'left', '#000');
     if (!WV.on && holdT > 0) { if (holdPaused) obj = 'HOLD PAUSED - retake da beacons!  ' + obj; else { var left = Math.ceil((M.hold || 0) - holdT); obj = 'HOLD DA BEACONS: ' + left + 's left!  ' + obj; } }
-    text(obj, 18, 84, 14, '#fff', 'left', '#000');
+    var os731 = 14;
+    while (os731 > 8) { ctx.font = 'bold ' + os731 + 'px "Trebuchet MS", Verdana, Arial, sans-serif'; if (ctx.measureText(obj).width <= fitW731) break; os731--; }
+    if (ctx.measureText(obj).width > fitW731) { var parts731 = obj.split('  •  '); obj = parts731[0]; for (var pi731 = 1; pi731 < parts731.length; pi731++) { if (ctx.measureText(obj + ' • ' + parts731[pi731]).width > fitW731) break; obj += ' • ' + parts731[pi731]; } }
+    text(obj, 18, 84, os731, '#fff', 'left', '#000');
     if (cat.st !== 'idle' && cat.z) {
       var eta = counterEta(), blink = Math.sin(now * 8) > 0;
       rr(8, 100, 360, 28, 8, blink ? 'rgba(170,25,10,0.88)' : 'rgba(120,20,10,0.88)', '#ff9a7a', 2);

@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.3.0",
+  "version": "7.3.1",
   "file": "OrkWarboss.html",
-  "sha256": "1d872503d985a9450ea799e2b72b77461bfdd7e1c939b0a915c8d16e084ed0f2",
-  "notes": "Waves and final boss wave, brave bonus, Mega ranks, 25s buffs, longer cooldowns with teef recharge, beacon fort art"
+  "sha256": "002abb9c3c84f9913551673280c5251f6e69b0a9c9654952954479db59172d15",
+  "notes": "HUD fix: WAAAGH meter moved up off ability buttons and recharge labels; objective line no longer runs under wave box"
 }
