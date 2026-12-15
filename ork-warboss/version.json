@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "5.1.0",
+  "version": "6.0.0",
   "file": "OrkWarboss.html",
-  "sha256": "dd7a88a4f36c280d0ccfbcae9988e2429a55b8f0f90f7048a3141738bad985a6",
-  "notes": "Boyz arrive automatically"
+  "sha256": "8e50d668cee454b64047ed923cb8b1c91d5d4a7eed3cfd2909228d6b84a17651",
+  "notes": "v6: 8 missions; new bosses Battle Tank, Jump-pack Captain, Librarian; Terminators, Bikers, Devastators; walled bunkers and Space Marine fortress; Big Choppa ground-pound (R / L3 / D-pad Up); trophies + Trophy Room; teef chests and gear drops; Ork sounds"
 }
