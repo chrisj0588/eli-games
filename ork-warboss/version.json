@@ -1,7 +1,7 @@
 {
   "game": "ork-warboss",
-  "version": "7.5.0",
+  "version": "7.5.1",
   "file": "OrkWarboss.html",
-  "sha256": "46511bfefff7c656783fdf8ba20f6f28996eaf4451c41ac901e3f05209f458bd",
-  "notes": "Danger update: Marines hit Gaz about 2x harder, slower regen, Devastators and bosses focus Gaz with laser warnings, dodgeable bombardments, red danger edges and heartbeat, Last Stand WAAAGH comeback, fewer and smaller heals."
+  "sha256": "f7b55a4d4cf86d9d2e195b25572f15ef5b7011d3952084f9ff0c5d756422dbfe",
+  "notes": "Health rewards for killing: small kill heal for Gaz and Big Mek, elite grub drops, mini-boss and boss grub feasts, base drops halfway back to v7.4. Danger features kept."
 }
