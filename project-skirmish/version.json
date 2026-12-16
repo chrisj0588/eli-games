@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.8.3",
+  "version": "0.8.6",
   "file": "ProjectSkirmish.html",
-  "sha256": "72f7b2a857e0170df8aa343c6a8bd5326c2860ee4ddd7a9fd204508a82df7205",
-  "notes": "v0.8.3: Collapsible roster panes (slim chips by default, full, or hidden; R key, right-stick click, or the Rosters button), bigger board, slim bottom action bar, floating stat card for any operative (Esc or click away closes it). Mid-match save and resume with Continue battle on the title screen and Save battle in the pause menu. Campaign codes now record their campaign and switch to it on load; old codes still work"
+  "sha256": "f3002eed137895b0f9994903ad2a09d7c573244f68c08a1f90cad560b44b8a2e",
+  "notes": "v0.8.6: Whole-board default view with full roster cards in the side spaces (minimizable to slim chips or hidden with pull tabs, R key); the board grows into the freed space when rosters are minimized. Fullscreen button, slimmer top and bottom bars. Terrain pass: vantage platforms drawn as connected raised decks with corner joins, stairs that climb up onto the deck, darker detailed blast hatches, detailed vault doors and barricades, objective tint moved under the terrain, one subtle OVERSEER GALLERY label."
 }
