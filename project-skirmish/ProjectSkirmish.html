@@ -4847,6 +4847,54 @@ root.SkirmishAI = {
       M('rc_bruiser_drill', 'Breaching Drill', 4, [5, 6], 2, 'Slow but devastating.'),
       M('rc_bruiser_fists', 'Twin Shock Fists', 6, [3, 5], 1, 'A flurry of charged punches.')
     ]
+    /* ---------------- COG SWARM (added by build) ---------------- */
+    ,cs_leader: [
+      R('cs_leader_std', 'Arc Carbine', 4, 9, 6, [3, 4], 0, 'Standard issue. Crackling mid-range fire.'),
+      R('cs_leader_lance', 'Command Lance', 3, 12, 9, [4, 5], 1, 'A focused beam that punches through light cover.', ['pierceLight']),
+      R('cs_leader_repeater', 'Uplink Repeater', 5, 7, 5, [2, 3], 0, 'Fast linked fire. Best up close.', ['closeQuarters']),
+      R('cs_leader_marker', 'Designator Carbine', 4, 9, 6, [3, 4], 1, 'Marks the target for the network.', ['marker']),
+      M('cs_leader_mstd', 'Shock Gauntlet', 3, [3, 4], 0, 'Standard issue charged fist.'),
+      M('cs_leader_glaive', 'Arc Glaive', 4, [4, 5], 2, 'A long polearm with a crackling edge.'),
+      M('cs_leader_shield', 'Bulwark Shield', 3, [3, 4], 1, 'One fewer strike, but the shield turns blows aside.', ['shield'])
+    ],
+    cs_heavy: [
+      R('cs_heavy_std', 'Rotary Driver', 6, 10, 6, [2, 4], 0, 'Standard issue. A steady hail of slugs.'),
+      R('cs_heavy_siege', 'Siege Driver', 4, 12, 9, [4, 5], 2, 'Heavy rounds. Ignores light cover.', ['pierceLight', 'heavy']),
+      R('cs_heavy_mortar', 'Arc Mortar', 4, 10, 7, [3, 4], 2, 'Lobbed shells that also hit units beside the target.', ['blast']),
+      R('cs_heavy_suppress', 'Pinning Driver', 5, 10, 6, [2, 3], 1, 'Hits pin the target down.', ['pinning']),
+      M('cs_heavy_mstd', 'Hydraulic Fist', 3, [3, 4], 0, 'Standard issue piston fist.'),
+      M('cs_heavy_ram', 'Breacher Ram', 4, [4, 5], 1, 'A heavy demolition ram.')
+    ],
+    cs_marksman: [
+      R('cs_marksman_std', 'Rail Lance', 4, 14, 12, [3, 5], 0, 'Standard issue. Long range precision.'),
+      R('cs_marksman_heavy', 'Heavy Rail Lance', 3, 16, 14, [5, 6], 2, 'Massive slugs. Heavy cover only counts as light.', ['pierceHeavy', 'heavy']),
+      R('cs_marksman_stasis', 'Stasis Lance', 3, 14, 12, [3, 4], 1, 'Hits slow the target.', ['pinning']),
+      M('cs_marksman_mstd', 'Edge', 2, [2, 3], 0, 'Standard issue blade.'),
+      M('cs_marksman_twin', 'Twin Edges', 4, [2, 3], 1, 'A pair of fast blades.')
+    ],
+    cs_medic: [
+      R('cs_medic_std', 'Rivet Pistol', 3, 7, 4, [2, 3], 0, 'Standard issue sidearm.'),
+      R('cs_medic_torch', 'Plasma Torch', 4, 5, 3, [3, 4], 1, 'Short-range cutter. Ignores cover.', ['flame']),
+      R('cs_medic_carbine', 'Repair Carbine', 4, 9, 6, [2, 3], 1, 'A longer reach for a support unit.'),
+      M('cs_medic_mstd', 'Welding Arm', 2, [2, 3], 0, 'Standard issue.'),
+      M('cs_medic_cutter', 'Arc Cutter', 3, [3, 4], 1, 'Industrial cutter repurposed for combat.', ['stun'])
+    ],
+    cs_scout: [
+      R('cs_scout_std', 'Needle Gun', 4, 7, 4, [2, 3], 0, 'Standard issue. Light and quick.'),
+      R('cs_scout_silenced', 'Silenced Needle Gun', 4, 8, 5, [2, 3], 1, 'Quiet shots from hiding.'),
+      R('cs_scout_carbine', 'Skitter Carbine', 4, 9, 6, [3, 3], 1, 'More reach for a scout.'),
+      R('cs_scout_none', 'No ranged weapon', 0, 0, 0, [0, 0], -1, 'Travel light. Frees 1 point.', ['none']),
+      M('cs_scout_mstd', 'Blades', 3, [2, 3], 0, 'Standard issue.'),
+      M('cs_scout_talons', 'Shock Talons', 4, [2, 4], 1, 'Charged claws.', ['stun'])
+    ],
+    cs_breaker: [
+      R('cs_breaker_std', 'No ranged weapon', 0, 0, 0, [0, 0], 0, 'Standard issue: Tor fights hand to hand.', ['none']),
+      R('cs_breaker_pistol', 'Rivet Pistol', 3, 6, 4, [2, 3], 1, 'A sidearm for the approach.'),
+      R('cs_breaker_scatter', 'Scatter Caster', 4, 4, 3, [3, 4], 2, 'Short-range blast.', ['closeQuarters']),
+      M('cs_breaker_mstd', 'Piston Ram', 5, [3, 5], 0, 'Standard issue.'),
+      M('cs_breaker_drill', 'Breaching Drill', 4, [5, 6], 2, 'Slow but devastating.'),
+      M('cs_breaker_clamps', 'Shock Clamps', 6, [3, 4], 1, 'A flurry of crushing clamps.', ['stun'])
+    ]
   };
 
   // Trait catalogue (read by the hooks below). text is shown on the weapon card.
@@ -4896,7 +4944,7 @@ root.SkirmishAI = {
       text: 'The first ranged shot of each activation gets +1 die (not Watch shots).' }
   ];
 
-  var FACTION_IDS = ['lumenGuard', 'rustclawClan'];
+  var FACTION_IDS = ['lumenGuard', 'rustclawClan', 'cogSwarm'];
   var ROLE_SPRITE = { star: 'leader', square: 'heavy', scope: 'sniper', plus: 'medic', chevron: 'scout', fist: 'brawler' };
 
   /* ---------------- helpers ---------------- */
@@ -4914,7 +4962,7 @@ root.SkirmishAI = {
     for (var i = 0; i < F.operatives.length; i++) if (F.operatives[i].id === opId) return F.operatives[i];
     return null;
   }
-  function factionOfOp(opId) { for (var k in WEAPONS) if (k === opId) return k.indexOf('lg_') === 0 ? 'lumenGuard' : 'rustclawClan'; return null; }
+  function factionOfOp(opId) { for (var k in WEAPONS) if (k === opId) return k.indexOf('lg_') === 0 ? 'lumenGuard' : k.indexOf('cs_') === 0 ? 'cogSwarm' : 'rustclawClan'; return null; }
   function opIds(fid) { var F = factionDef(fid); if (F) return F.operatives.map(function (o) { return o.id; }); return Object.keys(WEAPONS).filter(function (k) { return factionOfOp(k) === fid; }); }
   function weaponsFor(opId) { return WEAPONS[opId] || []; }
   function weaponById(opId, wid) { var L = weaponsFor(opId); for (var i = 0; i < L.length; i++) if (L[i].id === wid) return L[i]; return null; }
@@ -4986,6 +5034,28 @@ root.SkirmishAI = {
         rc_fixer: { ranged: 'rc_fixer_cutter', gear: ['grapple'] },
         rc_scout: { melee: 'rc_scout_shock', gear: ['smoke', 'cloak'] },
         rc_bruiser: { gear: ['grapple', 'boots'] } } }
+    ]
+    ,cogSwarm: [
+      { id: 'standard', name: 'Standard Issue', text: 'Factory kit. Nothing spent.', ops: {} },
+      { id: 'breach', name: 'Breach Protocol', text: 'Close-range cutters, grenades and a shield for storming objectives.', ops: {
+        cs_leader: { melee: 'cs_leader_shield', gear: ['frag'] },
+        cs_heavy: { ranged: 'cs_heavy_mortar' },
+        cs_medic: { ranged: 'cs_medic_torch', gear: ['medkit'] },
+        cs_scout: { gear: ['smoke'] },
+        cs_breaker: { melee: 'cs_breaker_clamps' } } },
+      { id: 'firingline', name: 'Firing Line', text: 'Long range lances, optics and pinning fire.', ops: {
+        cs_leader: { ranged: 'cs_leader_lance' },
+        cs_heavy: { ranged: 'cs_heavy_siege', gear: ['drum'] },
+        cs_marksman: { ranged: 'cs_marksman_heavy', gear: ['optic'] },
+        cs_medic: { gear: ['scanner'] },
+        cs_scout: { ranged: 'cs_scout_carbine' } } },
+      { id: 'swarm', name: 'Swarm Advance', text: 'Speed, relays and linked fire to seize ground early.', ops: {
+        cs_leader: { ranged: 'cs_leader_repeater', gear: ['relay'] },
+        cs_heavy: { gear: ['plate'] },
+        cs_marksman: { ranged: 'cs_marksman_stasis' },
+        cs_medic: { gear: ['stim'] },
+        cs_scout: { ranged: 'cs_scout_silenced', gear: ['boots', 'smoke'] },
+        cs_breaker: { gear: ['boots'] } } }
     ]
   };
 
@@ -5229,7 +5299,7 @@ root.SkirmishAI = {
   // Compact code for Pages (no storage): "A1-" + base32 of a tiny encoding.
   var B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   function exportCode(fid) {
-    var L = getLoadout(fid), parts = [fid === 'lumenGuard' ? 'L' : 'R'];
+    var L = getLoadout(fid), parts = [fid === 'lumenGuard' ? 'L' : fid === 'cogSwarm' ? 'C' : 'R'];
     opIds(fid).forEach(function (op) {
       var sel = L.ops[op], W = weaponsFor(op);
       var ri = 0, mi = 0, rs = W.filter(function (w) { return w.slot === 'ranged'; }), ms = W.filter(function (w) { return w.slot === 'melee'; });
@@ -5242,7 +5312,7 @@ root.SkirmishAI = {
   function importCode(code) {
     code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
     if (code.slice(0, 2) !== 'A1') return null;
-    var fid = code[2] === 'L' ? 'lumenGuard' : code[2] === 'R' ? 'rustclawClan' : null; if (!fid) return null;
+    var fid = code[2] === 'L' ? 'lumenGuard' : code[2] === 'R' ? 'rustclawClan' : code[2] === 'C' ? 'cogSwarm' : null; if (!fid) return null;
     var L = defaultLoadout(fid), ids = opIds(fid), p = 3;
     for (var k = 0; k < ids.length; k++) {
       var s = code.slice(p, p + 4); p += 4; if (s.length < 4) return null;
@@ -5651,7 +5721,7 @@ root.SkirmishAI = {
       if (id === 'saveback') { close(true); return; }
     }
     function cycleOp(d) { var n = opIds(S.faction).length; S.op = (S.op + d + n) % n; if (S.focus && S.focus.indexOf('op:') === 0) S.focus = 'op:' + S.op; sfx('click'); }
-    function cycleFaction(d) { var i = FACTION_IDS.indexOf(S.faction); S.faction = FACTION_IDS[(i + d + 2) % 2]; S.op = 0; sfx('click'); }
+    function cycleFaction(d) { var i = FACTION_IDS.indexOf(S.faction); S.faction = FACTION_IDS[(i + d + FACTION_IDS.length) % FACTION_IDS.length]; S.op = 0; sfx('click'); }
 
     function moveFocus(dx, dy) {
       var list = BT.filter(function (b) { return b.enabled; }); if (!list.length) return;
@@ -5796,7 +5866,7 @@ root.SkirmishAI = {
       text('Wargear and loadouts', 30, 58, 12, PAL.dim, 'left');
       FACTION_IDS.forEach(function (f, i) {
         var FF = factionDef(f) || { name: f, color: '#888' };
-        plainButton('fac:' + f, 330 + i * 210, 20, 200, 38, FF.name.toUpperCase(), { active: S.faction === f, col: shade(FF.color, -0.55), size: 14 });
+        plainButton('fac:' + f, 330 + i * 153, 20, 146, 38, FF.name.toUpperCase(), { active: S.faction === f, col: shade(FF.color, -0.55), size: 14 });
       });
       // budget
       var tc = teamCost(draft()), bx = 790, bw = 232;
@@ -8806,7 +8876,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.8.1';
+var VERSION = '0.8.2';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
