@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "file": "ProjectSkirmish.html",
-  "sha256": "6f2a49b1ebaac0dab7a03399e69d191488adb28d21aacef7b568628f2b1d60b1",
-  "notes": "v0.6.0: meta pack (medals, stats, 3 save slots, Settings), rules editor with presets, Cog Swarm third faction, volume/anim/shake/colorblind settings"
+  "sha256": "5990fa9595d2737f858f45cb604a47f0aa5d727b1f715c60d8b962fbac1b956d",
+  "notes": "v0.7.0: Armory pack (loadouts, wargear, Gear action, AI gear use; Shroud Cloak and Pulse Scanner names), Map Editor pack (custom maps in Kill zone list, playtest + back to editor), campaign code keeps retry count"
 }
