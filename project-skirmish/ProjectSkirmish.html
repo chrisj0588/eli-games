@@ -1780,6 +1780,15 @@ function snapshotFromCore(core) {
       d: u.d, st: Object.assign({}, u.st), uses: u.uses, carrying: !!u.carrying, ap: u.ap, used: Object.assign({}, u.used || {}), moved: !!u.moved,
       slowedNow: !!u.slowedNow, active: G.active === u });
   });
+  var TR = typeof window !== 'undefined' ? window.SkirmishTerrain : null;
+  if (TR && TR.fogOn && TR.fogOn(G)) {
+    try {
+      var me = G.active ? G.active.side : G.turn, known = TR.visibleEnemiesFor(me, G), byId = {};
+      known.forEach(function (k) { byId[k.id] = k; });
+      S.units = S.units.filter(function (u) { return u.side === me || u.down || byId[u.id]; });
+      S.units.forEach(function (u) { var k = byId[u.id]; if (k && k.ghost) { u.x = k.x; u.y = k.y; u.ghost = true; u.order = 'hide'; } });
+    } catch (e) {}
+  }
   return S;
 }
 function prep(S) { buildOcc(S); losPrep(S); S.byId = {}; S.units.forEach(function (u) { S.byId[u.id] = u; }); }
@@ -3794,6 +3803,8 @@ root.SkirmishAI = {
   // ------------------------------------------------------------------ settings
   var SETTINGS_KEY = 'skirmish.settings';
   var SETTING_DEFS = [
+    { k: 'destructibleCover', label: 'Destructible cover', type: 'bool', def: true },
+    { k: 'fogOfWar', label: 'Fog of war', type: 'bool', def: false },
     { k: 'masterVolume', label: 'Master volume', type: 'range', min: 0, max: 100, step: 10, def: 80 },
     { k: 'musicVolume', label: 'Music volume', type: 'range', min: 0, max: 100, step: 10, def: 60 },
     { k: 'sfxVolume', label: 'Effects volume', type: 'range', min: 0, max: 100, step: 10, def: 80 },
@@ -7329,6 +7340,550 @@ root.SkirmishAI = {
   root.SkirmishEditor = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
+/* Project Skirmish - TERRAIN pack: destructible cover + fog of war.
+ * Self-contained, procedural canvas drawing only (no image files). Defines window.SkirmishTerrain.
+ * Safe to load before integration: nothing changes until the core calls the hooks (see packs/TERRAIN-README.md).
+ *
+ * Tile model (core chars): '.' open, 'c' crate (light cover, impassable), '#' heavy cover / wall (impassable, blocks sight),
+ *   'h' high ground, 'r' rubble (cost 2), 'D'/'d' door, 'T' terminal (light cover, objective).
+ * Maps from packs/maps.js tell heavy cover ('h') apart from walls ('#'); both become core '#'. The pack re-reads the
+ * original map to mark walls as indestructible. Core-only maps have no wall type, so their '#' counts as heavy cover.
+ */
+(function (root) {
+  'use strict';
+  var VERSION = '1.0.0';
+  var TAU = Math.PI * 2;
+  var DEF = { GW: 16, GH: 12, BX: 262, BY: 86, TS: 44 };
+  var CFG = {
+    lightHp: 2,          // light cover HP
+    heavyHp: 5,          // heavy cover HP
+    lightAt: 2,          // heavy cover with HP <= 2 becomes light cover
+    missChipOn: 5,       // a fully missed shot chips the cover the target used on d6 >= 5
+    missChipHeavyOn: 4,  // ... on d6 >= 4 for heavy weapons
+    heavyHitChip: 1,     // heavy weapons chip the target's cover by this much on every shot
+    blastDmg: 2,         // frag / Blast / explosion damage to cover in the 3x3 area
+    blastRadius: 1,
+    visionRange: 10,     // fog: squares (Chebyshev) an operative can see
+    adjacentAlways: 2,   // fog: tiles this close are seen even without line of sight (hearing / awareness)
+    ghostMaxAge: 2,      // fog: last-known markers fade after this many Turning Points
+    maxEvents: 24
+  };
+  var KEY_DESTRUCT = 'destructibleCover', KEY_FOG = 'fogOfWar';
+  var core = null, ropts = {}, local = {}, fogCache = { key: null };
+
+  /* ---------- small utils ---------- */
+  function W() { return (ropts.GW) || DEF.GW; }
+  function Hh() { return (ropts.GH) || DEF.GH; }
+  function inside(x, y) { return x >= 0 && y >= 0 && x < W() && y < Hh(); }
+  function cheb(ax, ay, bx, by) { return Math.max(Math.abs(ax - bx), Math.abs(ay - by)); }
+  function K(x, y) { return x + ',' + y; }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function tileOf(G, x, y) { if (!G || !G.grid || !inside(x, y)) return '#'; return G.grid[y][x]; }
+  function blocksSightT(t) { return t === '#' || t === 'D'; }
+  function hash(x, y, s) { var h = (x * 374761393 + y * 668265263 + (s || 0) * 2246822519) | 0; h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; }
+
+  /* ---------- settings ---------- */
+  function metaSetting(k) {
+    try { var M = root.SkirmishMeta; if (M && typeof M.getSetting === 'function') { var v = M.getSetting(k); if (v !== undefined && v !== null) return !!v; } } catch (e) {}
+    if (k in local) return local[k];
+    return undefined;
+  }
+  function setSetting(k, v) {
+    local[k] = !!v;
+    try { var M = root.SkirmishMeta; if (M && typeof M.setSetting === 'function') M.setSetting(k, !!v); } catch (e) {}
+    try { if (root.localStorage) root.localStorage.setItem('skirmish.terrain.' + k, v ? '1' : '0'); } catch (e) {}
+    return !!v;
+  }
+  function loadLocal() {
+    try { if (root.localStorage) { [KEY_DESTRUCT, KEY_FOG].forEach(function (k) { var v = root.localStorage.getItem('skirmish.terrain.' + k); if (v !== null) local[k] = v === '1'; }); } } catch (e) {}
+  }
+  loadLocal();
+  // priority: per-match cfg (G.cfg.destructibleCover / G.cfg.fogOfWar) > SkirmishMeta setting > pack-local setting > default
+  function isDestructibleOn(G) {
+    if (G && G.cfg && typeof G.cfg[KEY_DESTRUCT] === 'boolean') return G.cfg[KEY_DESTRUCT];
+    var s = metaSetting(KEY_DESTRUCT); if (s !== undefined) return s;
+    if (G && G.cfg && G.cfg.tutorial) return false;
+    return true;
+  }
+  function isFogOn(G) {
+    if (G && G.cfg && typeof G.cfg[KEY_FOG] === 'boolean') return G.cfg[KEY_FOG];
+    var s = metaSetting(KEY_FOG); if (s !== undefined) return s;
+    return false;
+  }
+
+  /* ---------- original map kinds (heavy cover vs wall) ---------- */
+  function sourceKinds(G) {
+    var md = G && G.mapDef; if (!md) return null;
+    var SM = root.SkirmishMaps;
+    try {
+      if (SM && md.id && md.id !== 'random' && SM.getMap && SM.getMap(md.id) && SM.getMap(md.id).rows) return SM.getMap(md.id).rows;
+      if (md.packRows) return md.packRows;
+    } catch (e) {}
+    return null;
+  }
+
+  /* ---------- state ---------- */
+  function initMatch(G, opts) {
+    if (!G || !G.grid) return null;
+    opts = opts || {};
+    var src = sourceKinds(G), cells = {}, base = [];
+    for (var y = 0; y < Hh(); y++) {
+      var row = '';
+      for (var x = 0; x < W(); x++) {
+        var t = G.grid[y][x]; row += t;
+        if (t === 'c') cells[K(x, y)] = { kind: 'light', hp: CFG.lightHp, max: CFG.lightHp, orig: 'c', built: false };
+        else if (t === '#') {
+          var wall = false;
+          if (src && src[y]) { var s = src[y][x]; wall = s === '#'; }
+          // core-only maps: '#' is described as "wall (heavy cover)" and there is no separate wall type -> destructible heavy
+          cells[K(x, y)] = wall ? { kind: 'wall', hp: 0, max: 0, orig: '#' } : { kind: 'heavy', hp: CFG.heavyHp, max: CFG.heavyHp, orig: '#' };
+        }
+      }
+      base.push(row);
+    }
+    var cfg = G.cfg || {};
+    G.terrain = {
+      v: 1, base: base, cells: cells, flags: {},
+      destructible: typeof opts.destructible === 'boolean' ? opts.destructible : (typeof cfg[KEY_DESTRUCT] === 'boolean' ? cfg[KEY_DESTRUCT] : isDestructibleOn(G)),
+      fog: typeof opts.fog === 'boolean' ? opts.fog : (typeof cfg[KEY_FOG] === 'boolean' ? cfg[KEY_FOG] : isFogOn(G)),
+      seen: [{}, {}], last: [{}, {}], events: [], seq: 0, srcKnown: !!src
+    };
+    fogCache.key = null;
+    return G.terrain;
+  }
+  function T(G) { if (!G) return null; if (!G.terrain || G.terrain.v !== 1) initMatch(G); return G.terrain; }
+  // keep cells in sync with tiles the core adds or changes later (built barricades etc.)
+  function sync(G) {
+    var t = T(G); if (!t) return null;
+    for (var k in t.cells) {
+      var p = k.split(','), x = +p[0], y = +p[1], c = t.cells[k], g = tileOf(G, x, y);
+      var want = (c.kind === 'light' || c.kind === 'heavyDown') ? 'c' : (c.kind === 'heavy' || c.kind === 'wall') ? '#' : c.kind === 'rubble' ? 'r' : null;
+      if (want && g !== want) {
+        if (g === 'c') t.cells[k] = { kind: 'light', hp: CFG.lightHp, max: CFG.lightHp, orig: 'c', built: true };
+        else if (g === '#') t.cells[k] = { kind: c.kind === 'wall' ? 'wall' : 'heavy', hp: CFG.heavyHp, max: CFG.heavyHp, orig: '#' };
+        else delete t.cells[k];
+      }
+    }
+    for (var y2 = 0; y2 < Hh(); y2++) for (var x2 = 0; x2 < W(); x2++) {
+      var g2 = G.grid[y2][x2], k2 = K(x2, y2);
+      if (g2 === 'c' && !t.cells[k2]) t.cells[k2] = { kind: 'light', hp: CFG.lightHp, max: CFG.lightHp, orig: 'c', built: true };
+      if (g2 === '#' && !t.cells[k2]) t.cells[k2] = { kind: 'heavy', hp: CFG.heavyHp, max: CFG.heavyHp, orig: '#' };
+    }
+    return t;
+  }
+  function flagWall(G, x, y, on) { var t = T(G); if (!t) return; var k = K(x, y), c = t.cells[k]; if (on === false) delete t.flags[k]; else t.flags[k] = 'wall'; if (c && on !== false && c.kind === 'heavy') c.kind = 'wall'; if (c && on === false && c.kind === 'wall') { c.kind = 'heavy'; c.hp = c.max = CFG.heavyHp; } }
+  function flagDestructible(G, x, y) { flagWall(G, x, y, false); }
+  function cellState(G, x, y) {
+    var t = sync(G); if (!t) return null; var k = K(x, y), c = t.cells[k]; if (!c) return null;
+    var lvl = (c.kind === 'light' || c.kind === 'heavyDown') ? 'light' : c.kind === 'heavy' ? 'heavy' : null;
+    var destructible = !!lvl && t.flags[k] !== 'wall';
+    if (c.kind === 'wall') destructible = false;
+    return { x: x, y: y, kind: c.kind, level: lvl, hp: c.hp, max: c.max, destructible: destructible,
+      damaged: !!lvl && (c.hp < (c.kind === 'heavy' ? CFG.heavyHp : CFG.lightHp) || c.kind === 'heavyDown') };
+  }
+  function destructibleOn(G) { var t = T(G); return !!t && t.destructible !== false; }
+  function fogOn(G) { var t = T(G); return !!t && !!t.fog; }
+  function setMatchOption(G, key, v) { var t = T(G); if (!t) return; if (key === KEY_DESTRUCT) t.destructible = !!v; if (key === KEY_FOG) { t.fog = !!v; fogCache.key = null; } }
+
+  /* ---------- cover lookup (mirrors core coverFrom: neighbour tiles toward the shooter, cos > 0.5) ---------- */
+  function coverTilesFor(G, sx, sy, tx, ty) {
+    if (cheb(sx, sy, tx, ty) <= 1) return [];
+    var vx = sx - tx, vy = sy - ty, vl = Math.hypot(vx, vy), out = [];
+    for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
+      if (!dx && !dy) continue;
+      var x = tx + dx, y = ty + dy, g = tileOf(G, x, y), cv = (g === 'c' || g === 'T') ? 'light' : (g === '#' || g === 'D') ? 'heavy' : null;
+      if (!cv) continue;
+      var cos = (dx * vx + dy * vy) / (Math.hypot(dx, dy) * vl);
+      if (cos > 0.5) out.push({ x: x, y: y, level: cv, cos: cos });
+    }
+    out.sort(function (a, b) { return (a.level === b.level ? 0 : a.level === 'heavy' ? -1 : 1) || (b.cos - a.cos); });
+    return out;
+  }
+  function isHeavyWeapon(w) {
+    if (!w) return false;
+    if (w.heavy) return true;
+    var sp = w.special || w.traits || [];
+    if (sp.indexOf && (sp.indexOf('heavy') >= 0 || sp.indexOf('blast') >= 0)) return true;
+    return /\b(cannon|launcher|rocket|rail|heavy|lance|mortar)\b/i.test(w.name || '');
+  }
+
+  /* ---------- damage (pure core works on a state object {grid, terrain}) ---------- */
+  function applyToCell(S, x, y, dmg, out) {
+    var t = S.terrain, k = K(x, y), c = t.cells[k]; if (!c || dmg <= 0) return null;
+    var g = S.grid[y][x];
+    var lvl = c.kind === 'heavy' ? 'heavy' : (c.kind === 'light' || c.kind === 'heavyDown') ? 'light' : null;
+    if (!lvl || g === 'T' || g === 'D' || g === 'd') return null;
+    if (c.kind === 'wall' || t.flags[k] === 'wall') return null;
+    var before = c.kind, hp0 = c.hp;
+    c.hp = Math.max(0, c.hp - dmg);
+    var change = null;
+    if (c.hp <= 0) { c.kind = 'rubble'; S.grid[y][x] = 'r'; change = 'rubble'; }
+    else if (c.kind === 'heavy' && c.hp <= CFG.lightAt) { c.kind = 'heavyDown'; S.grid[y][x] = 'c'; change = 'light'; }
+    var ev = { x: x, y: y, dmg: Math.min(dmg, hp0), hp: c.hp, before: before, after: c.kind, change: change };
+    if (out) out.push(ev);
+    return ev;
+  }
+  function stateCopy(G) { return { grid: G.grid.map(function (r) { return r.slice(); }), terrain: clone(T(G)) }; }
+  function pushEvent(G, ev, cause) { var t = G.terrain; ev.cause = cause || ''; ev.seq = ++t.seq; ev.tp = G.tp || 0; t.events.push(ev); if (t.events.length > CFG.maxEvents) t.events.shift(); }
+  var LOGMSG = { light: 'Heavy cover is broken down to light cover', rubble: 'Cover is blasted into rubble (rough ground: costs 2 to enter)' };
+  function fxFor(ev) {
+    var F = root.SkirmishFX; if (!F) return;
+    try {
+      if (ev.change === 'rubble' && typeof F.explosion === 'function') F.explosion({ x: ev.x, y: ev.y }, { small: true });
+      if (typeof F.coverHit === 'function') F.coverHit({ x: ev.x, y: ev.y });
+    } catch (e) {}
+  }
+  function finish(G, evs, cause, C) {
+    evs.forEach(function (ev) {
+      pushEvent(G, ev, cause); fxFor(ev);
+      if (ev.change && C) {
+        try { if (C.addLog) C.addLog(LOGMSG[ev.change] + ' at ' + String.fromCharCode(65 + ev.x) + (ev.y + 1) + '.', '#d7ccc8'); if (C.floatText) C.floatText(ev.x, ev.y - 0.4, ev.change === 'rubble' ? 'RUBBLE' : 'COVER BROKEN', '#d7ccc8', true); } catch (e) {}
+      }
+      if (ev.change) fogCache.key = null;
+    });
+    return evs;
+  }
+  /** Damage one cover tile. Returns the event list (possibly empty). */
+  function damageCover(G, x, y, dmg, cause, C) {
+    if (!G || !destructibleOn(G)) return [];
+    sync(G); var evs = []; applyToCell(G, x, y, dmg, evs); return finish(G, evs, cause, C);
+  }
+  /** Explosion / frag / Blast: damages every destructible cover tile in the (2r+1) square. */
+  function blast(G, x, y, o, C) {
+    o = typeof o === 'number' ? { dmg: o } : (o || {});
+    if (!G || !destructibleOn(G)) return [];
+    sync(G);
+    var r = o.radius == null ? CFG.blastRadius : o.radius, dmg = o.dmg == null ? CFG.blastDmg : o.dmg, evs = [];
+    for (var dy = -r; dy <= r; dy++) for (var dx = -r; dx <= r; dx++) if (inside(x + dx, y + dy)) applyToCell(G, x + dx, y + dy, dmg, evs);
+    return finish(G, evs, o.cause || 'blast', C);
+  }
+  function roll(C) { if (C && typeof C.d6 === 'function') return C.d6(); return 1 + Math.floor(Math.random() * 6); }
+  /**
+   * After a REAL shot resolves (never during previews). att/def units, p = rangedParams result, r = rollRanged result.
+   * Uses C.d6 (the core dice) for the stray-hit roll.
+   */
+  function onShot(G, att, def, p, r, o, C) {
+    o = o || {};
+    if (!G || !att || !def || !destructibleOn(G)) return [];
+    if (!p || !p.cover) return [];
+    sync(G);
+    var tiles = coverTilesFor(G, att.x, att.y, def.x, def.y).filter(function (q) { var s = cellState(G, q.x, q.y); return s && s.destructible; });
+    if (!tiles.length) return [];
+    var tgt = tiles[0], w = o.weapon || p.weapon || (att.d && att.d.ranged), heavy = isHeavyWeapon(w);
+    var hits = r ? ((r.hitsN || 0) + (r.hitsC || 0)) : 0, dmg = 0, cause = '';
+    if (heavy) { dmg += CFG.heavyHitChip; cause = 'heavy weapon'; }
+    if (hits === 0) {
+      var v = roll(C), need = heavy ? CFG.missChipHeavyOn : CFG.missChipOn;
+      if (v >= need) { dmg += 1; cause = cause ? cause + ' + stray shots' : 'stray shots'; }
+    }
+    if (!dmg) return [];
+    return damageCover(G, tgt.x, tgt.y, dmg, cause, C);
+  }
+  /** After SkirmishArmory.useGear(...) for a frag grenade: call with the throw target. */
+  function onFrag(G, target, C) { if (!target) return []; return blast(G, target.x, target.y, { cause: 'frag' }, C); }
+  /** After SkirmishArmory.afterAttack: Blast-trait splash damages cover at the target's tile. */
+  function onBlastAttack(G, def, p, r, o, C) {
+    if (!def || !p || p.kind !== 'shoot' || (o && o.watch)) return [];
+    var w = p.weapon, sp = (w && (w.special || w.traits)) || [];
+    if (!(sp.indexOf && sp.indexOf('blast') >= 0)) return [];
+    if (r && !((r.hitsN || 0) + (r.hitsC || 0))) return [];
+    return blast(G, def.x, def.y, { cause: 'blast weapon' }, C);
+  }
+
+  /* ---------- previews (pure, no RNG, no mutation) ---------- */
+  /** changes: [{x,y,dmg}] or [{type:'blast', x, y, radius, dmg}]. Returns { grid:[strings], cells, events } of the hypothetical result. */
+  function previewCoverAfter(G, changes) {
+    if (!G) return null;
+    sync(G);
+    var S = stateCopy(G), evs = [], on = destructibleOn(G);
+    (changes || []).forEach(function (c) {
+      if (!on) return;
+      if (c.type === 'blast' || c.blast) { var r = c.radius == null ? CFG.blastRadius : c.radius, d = c.dmg == null ? CFG.blastDmg : c.dmg; for (var dy = -r; dy <= r; dy++) for (var dx = -r; dx <= r; dx++) if (inside(c.x + dx, c.y + dy)) applyToCell(S, c.x + dx, c.y + dy, d, evs); }
+      else applyToCell(S, c.x, c.y, c.dmg == null ? 1 : c.dmg, evs);
+    });
+    return { grid: S.grid.map(function (r) { return r.join(''); }), cells: S.terrain.cells, events: evs };
+  }
+  /** What a planned shot MIGHT do to cover, without rolling. */
+  function previewShotCover(G, att, ax, ay, def, dx, dy, weapon) {
+    if (!G || !destructibleOn(G) || !att || !def) return null;
+    if (ax === undefined) { ax = att.x; ay = att.y; } if (dx === undefined) { dx = def.x; dy = def.y; }
+    sync(G);
+    var tiles = coverTilesFor(G, ax, ay, dx, dy).filter(function (q) { var s = cellState(G, q.x, q.y); return s && s.destructible; });
+    if (!tiles.length) return null;
+    var w = weapon || (att.d && att.d.ranged), heavy = isHeavyWeapon(w), q = tiles[0], s = cellState(G, q.x, q.y);
+    return { x: q.x, y: q.y, level: s.level, hp: s.hp, heavy: heavy, strayChance: (7 - (heavy ? CFG.missChipHeavyOn : CFG.missChipOn)) / 6, alwaysChip: heavy ? CFG.heavyHitChip : 0 };
+  }
+
+  /* ---------- movement ---------- */
+  function moveCostInto(G, x, y) { var t = tileOf(G, x, y); if (t === 'c' || t === '#' || t === 'T' || t === 'X') return Infinity; if (t === 'r' || t === 'D') return 2; return 1; }
+  function isRubble(G, x, y) { return tileOf(G, x, y) === 'r'; }
+
+  /* ---------- sight (same sampling as core canSee / segClear) ---------- */
+  function segClear(G, x0, y0, x1, y1, sx, sy, tx, ty) {
+    var dx = x1 - x0, dy = y1 - y0, n = Math.ceil(Math.hypot(dx, dy) * 6);
+    for (var i = 1; i < n; i++) { var x = x0 + dx * i / n, y = y0 + dy * i / n, cx = Math.floor(x), cy = Math.floor(y); if ((cx === sx && cy === sy) || (cx === tx && cy === ty)) continue; if (blocksSightT(tileOf(G, cx, cy))) return false; }
+    return true;
+  }
+  function los(G, sx, sy, tx, ty) {
+    if (sx === tx && sy === ty) return true;
+    var offs = [[0.5, 0.5], [0.2, 0.2], [0.8, 0.2], [0.2, 0.8], [0.8, 0.8]];
+    for (var i = 0; i < offs.length; i++) if (segClear(G, sx + offs[i][0], sy + offs[i][1], tx + 0.5, ty + 0.5, sx, sy, tx, ty)) return true;
+    return false;
+  }
+
+  /* ---------- fog of war ---------- */
+  function fogSig(G) {
+    var s = G.grid.map(function (r) { return r.join(''); }).join('|') + '#' + G.tp + '#';
+    G.units.forEach(function (u) { s += u.id + ':' + (u.down ? 'd' : '') + u.x + '.' + u.y + ';'; });
+    return s;
+  }
+  function computeVisible(G, side, range) {
+    var vis = [];
+    for (var y = 0; y < Hh(); y++) { vis.push([]); for (var x = 0; x < W(); x++) vis[y].push(0); }
+    G.units.forEach(function (u) {
+      if (u.down || u.side !== side) return;
+      var vr = u.visionRange || (u.d && u.d.visionRange) || range || CFG.visionRange;
+      for (var y2 = Math.max(0, u.y - vr); y2 <= Math.min(Hh() - 1, u.y + vr); y2++) for (var x2 = Math.max(0, u.x - vr); x2 <= Math.min(W() - 1, u.x + vr); x2++) {
+        if (vis[y2][x2]) continue;
+        var d = cheb(u.x, u.y, x2, y2);
+        if (d <= CFG.adjacentAlways || los(G, u.x, u.y, x2, y2)) vis[y2][x2] = 1;
+      }
+    });
+    return vis;
+  }
+  function fogState(G) {
+    var t = T(G), key = fogSig(G);
+    if (fogCache.key === key && fogCache.G === G && fogCache.t === t) return fogCache;
+    fogCache = { key: key, G: G, t: t, vis: [computeVisible(G, 0), computeVisible(G, 1)] };
+    return fogCache;
+  }
+  /** Update explored tiles and last-known enemy positions for BOTH sides. Call after every action / move step. Uses no RNG. */
+  function updateFog(G) {
+    if (!G || !fogOn(G)) return;
+    var t = T(G), F = fogState(G), tp = G.tp || 0;
+    for (var s = 0; s < 2; s++) {
+      var vis = F.vis[s], seen = t.seen[s], last = t.last[s];
+      for (var y = 0; y < Hh(); y++) for (var x = 0; x < W(); x++) if (vis[y][x]) seen[K(x, y)] = 1;
+      G.units.forEach(function (e) {
+        if (e.side === s) return;
+        if (e.down) { delete last[e.id]; return; }
+        if (vis[e.y] && vis[e.y][e.x]) last[e.id] = { x: e.x, y: e.y, tp: tp, name: e.name };
+        else if (last[e.id] && vis[last[e.id].y] && vis[last[e.id].y][e.x]) {
+          // the old spot is in view and the enemy is not there any more: it moved on unseen
+          var occupied = G.units.some(function (q) { return !q.down && q.side !== s && q.x === last[e.id].x && q.y === last[e.id].y; });
+          if (!occupied) delete last[e.id];
+        }
+      });
+    }
+  }
+  function visibleGrid(G, side) {
+    var out = [], y, x;
+    if (!fogOn(G)) { for (y = 0; y < Hh(); y++) { out.push([]); for (x = 0; x < W(); x++) out[y].push(2); } return out; }
+    updateFog(G);
+    var t = T(G), vis = fogState(G).vis[side];
+    for (y = 0; y < Hh(); y++) { out.push([]); for (x = 0; x < W(); x++) out[y].push(vis[y][x] ? 2 : t.seen[side][K(x, y)] ? 1 : 0); }
+    return out;
+  }
+  function isVisible(G, side, x, y) { if (!fogOn(G)) return true; var v = fogState(G).vis[side]; return !!(v[y] && v[y][x]); }
+  function isExplored(G, side, x, y) { if (!fogOn(G)) return true; updateFog(G); var t = T(G); return isVisible(G, side, x, y) || !!t.seen[side][K(x, y)]; }
+  /**
+   * Enemies of `side` that `side` knows about. Fog off: every living enemy, visible:true.
+   * Fog on: visible enemies (visible:true, real x,y) + hidden enemies seen before (visible:false, ghost:true, x,y = last known).
+   * Hidden enemies never seen are left out. Ghost entries still carry `unit` (the real object) so the core can act on it
+   * if it ever becomes legal; AI code must use x,y (last known) and must not target ghost entries.
+   */
+  function visibleEnemiesFor(side, G) {
+    if (!G) return [];
+    var out = [];
+    if (!fogOn(G)) { G.units.forEach(function (e) { if (!e.down && e.side !== side) out.push({ unit: e, id: e.id, x: e.x, y: e.y, visible: true, ghost: false }); }); return out; }
+    updateFog(G);
+    var t = T(G), tp = G.tp || 0;
+    G.units.forEach(function (e) {
+      if (e.down || e.side === side) return;
+      if (isVisible(G, side, e.x, e.y)) out.push({ unit: e, id: e.id, x: e.x, y: e.y, visible: true, ghost: false });
+      else { var l = t.last[side][e.id]; if (l) out.push({ unit: e, id: e.id, x: l.x, y: l.y, visible: false, ghost: true, age: tp - l.tp }); }
+    });
+    return out;
+  }
+  /** Which side's view the screen should show. null = show everything (AI vs AI, spectating, or fog off). */
+  function viewSide(G) {
+    if (!G || !G.sides || !fogOn(G)) return null;
+    var mode = G.cfg && G.cfg.mode;
+    if (mode === 'aivai') return null;
+    if (mode === 'hotseat') {
+      var s = G.turn;
+      if (G.active && G.sides[G.active.side] && G.sides[G.active.side].human) s = G.active.side;
+      if (G.sides[s] && G.sides[s].human) return s;
+      return G.lastHumanSide >= 0 ? G.lastHumanSide : 0;
+    }
+    if (G.sides[0].human) return 0;
+    if (G.sides[1].human) return 1;
+    return null;
+  }
+  function unitHiddenFor(G, u, side) { if (side == null || !fogOn(G) || !u || u.side === side) return false; return !isVisible(G, side, u.x, u.y); }
+
+  /* ---------- save / restore ---------- */
+  function serialize(G) { if (!G || !G.terrain) return null; var t = clone(G.terrain); t.grid = G.grid.map(function (r) { return r.join(''); }); return t; }
+  function restore(G, data) {
+    if (!G || !data || data.v !== 1) return false;
+    var d = clone(data);
+    if (d.grid) { d.grid.forEach(function (row, y) { if (G.grid[y]) for (var x = 0; x < row.length && x < G.grid[y].length; x++) G.grid[y][x] = row[x]; }); }
+    delete d.grid; G.terrain = d; fogCache.key = null; return true;
+  }
+
+  /* ---------- drawing ---------- */
+  function geom(o) { o = o || {}; return { BX: o.BX == null ? DEF.BX : o.BX, BY: o.BY == null ? DEF.BY : o.BY, TS: o.TS == null ? DEF.TS : o.TS }; }
+  function drawRubble(ctx, px, py, TS, x, y) {
+    ctx.save();
+    ctx.fillStyle = 'rgba(38,34,30,0.62)'; ctx.fillRect(px + 1, py + 1, TS - 2, TS - 2);
+    for (var i = 0; i < 12; i++) {
+      var rx = px + 6 + hash(x, y, i) * (TS - 12), ry = py + 6 + hash(x, y, i + 20) * (TS - 12), s = 3 + hash(x, y, i + 40) * 5, a = hash(x, y, i + 60) * TAU;
+      ctx.save(); ctx.translate(rx, ry); ctx.rotate(a);
+      ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(-s / 2 + 1.5, -s / 2 + 2, s, s * 0.8);
+      ctx.fillStyle = i % 3 === 0 ? '#9a8a74' : i % 3 === 1 ? '#6f675c' : '#857a6a'; ctx.fillRect(-s / 2, -s / 2, s, s * 0.8);
+      ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(-s / 2, -s / 2, s, 1.2);
+      ctx.restore();
+    }
+    // a bent piece of rebar / torn plating, so rubble reads as "was cover"
+    ctx.strokeStyle = 'rgba(60,55,48,0.9)'; ctx.lineWidth = 1.5; ctx.beginPath();
+    ctx.moveTo(px + 8 + hash(x, y, 90) * 6, py + TS - 10); ctx.lineTo(px + TS - 12, py + 12 + hash(x, y, 91) * 6); ctx.stroke();
+    ctx.strokeStyle = 'rgba(200,180,140,0.28)'; ctx.setLineDash([3, 3]); ctx.lineWidth = 1; ctx.strokeRect(px + 3.5, py + 3.5, TS - 7, TS - 7); ctx.setLineDash([]);
+    ctx.restore();
+  }
+  function cracks(ctx, px, py, TS, x, y, n, col) {
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.lineCap = 'round';
+    for (var i = 0; i < n; i++) {
+      var sx = px + 6 + hash(x, y, i + 3) * (TS - 12), sy = py + 2 + hash(x, y, i + 9) * (TS - 12);
+      ctx.beginPath(); ctx.moveTo(sx, sy);
+      var cx = sx, cy = sy;
+      for (var j = 0; j < 3; j++) {
+        cx += (hash(x, y, i * 7 + j) - 0.5) * 12; cy += 3 + hash(x, y, i * 5 + j + 1) * 6; ctx.lineTo(cx, cy);
+        if (j === 1) { var bx = cx + (hash(x, y, j + i) - 0.5) * 10, by = cy + 3; ctx.moveTo(cx, cy); ctx.lineTo(bx, by); ctx.moveTo(cx, cy); }
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function hpPips(ctx, px, py, TS, hp, max, col) {
+    ctx.save();
+    var w = 4, gap = 2, tot = max * w + (max - 1) * gap, x0 = px + (TS - tot) / 2, y0 = py + TS - 6;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(x0 - 2, y0 - 1.5, tot + 4, 6);
+    for (var i = 0; i < max; i++) { ctx.fillStyle = i < hp ? col : 'rgba(0,0,0,0.6)'; ctx.fillRect(x0 + i * (w + gap), y0, w, 3); }
+    ctx.restore();
+  }
+  /** Damage overlays for every tracked tile. Call inside drawBoard after the terrain props are drawn (board space). o: {BX,BY,TS} */
+  function drawDamage(ctx, G, o) {
+    if (!G || !G.terrain) return;
+    var t = sync(G), g = geom(o), TS = g.TS;
+    for (var k in t.cells) {
+      var c = t.cells[k], p = k.split(','), x = +p[0], y = +p[1], px = g.BX + x * TS, py = g.BY + y * TS;
+      if (c.kind === 'rubble' && tileOf(G, x, y) === 'r') { drawRubble(ctx, px, py, TS, x, y); continue; }
+      if (c.kind === 'heavyDown') {
+        ctx.save(); ctx.fillStyle = 'rgba(20,16,12,0.22)'; ctx.fillRect(px + 2, py - 2, TS - 4, TS); ctx.restore();
+        cracks(ctx, px, py, TS, x, y, 4, 'rgba(15,12,10,0.85)');
+        cracks(ctx, px, py, TS, x + 3, y, 2, 'rgba(230,215,180,0.35)');
+        hpPips(ctx, px, py, TS, c.hp, CFG.lightHp, '#e0b060');
+        continue;
+      }
+      if (c.kind === 'light' || c.kind === 'heavy') {
+        var max = c.kind === 'heavy' ? CFG.heavyHp : CFG.lightHp, lost = max - c.hp;
+        if (lost <= 0) continue;
+        var frac = lost / max;
+        var top = c.kind === 'heavy' ? py - 12 : py;
+        ctx.save(); ctx.fillStyle = 'rgba(10,8,6,' + (0.08 + frac * 0.22) + ')'; ctx.fillRect(px + 1, top + 1, TS - 2, TS - 2); ctx.restore();
+        cracks(ctx, px, top, TS, x, y, 1 + Math.round(frac * 4), 'rgba(12,10,8,0.85)');
+        if (frac > 0.4) cracks(ctx, px, top, TS, x + 1, y + 2, 2, 'rgba(235,220,190,0.3)');
+        ctx.save(); ctx.fillStyle = 'rgba(25,22,18,0.7)';
+        for (var i = 0; i < Math.round(frac * 3); i++) { var cxp = px + (i % 2 ? TS - 9 : 3), cyp = top + (i === 2 ? TS - 9 : 3); ctx.beginPath(); ctx.moveTo(cxp, cyp); ctx.lineTo(cxp + 6, cyp + 1); ctx.lineTo(cxp + 2, cyp + 6); ctx.closePath(); ctx.fill(); }
+        ctx.restore();
+        hpPips(ctx, px, py, TS, c.hp, max, c.kind === 'heavy' ? '#c9a45c' : '#d8c9a3');
+      }
+    }
+  }
+
+  var fogLayer = null, fogLctx = null;
+  /** Dark smoky fog overlay with soft edges, plus last-known ghost markers. o: {BX,BY,TS,side,time,ghosts} */
+  function drawFog(ctx, G, o) {
+    o = o || {};
+    var side = o.side !== undefined ? o.side : viewSide(G);
+    if (side == null || !fogOn(G)) return;
+    updateFog(G);
+    var g = geom(o), TS = g.TS, BW = W() * TS, BH = Hh() * TS, grid = visibleGrid(G, side), time = o.time || 0;
+    var doc = ctx.canvas && ctx.canvas.ownerDocument;
+    if (!fogLayer && doc && doc.createElement) { fogLayer = doc.createElement('canvas'); fogLayer.width = BW; fogLayer.height = BH; fogLctx = fogLayer.getContext('2d'); }
+    var L = fogLctx, y, x;
+    ctx.save();
+    if (L) {
+      L.setTransform(1, 0, 0, 1, 0, 0); L.globalCompositeOperation = 'source-over'; L.filter = 'none'; L.clearRect(0, 0, BW, BH);
+      for (y = 0; y < Hh(); y++) for (x = 0; x < W(); x++) {
+        var v = grid[y][x]; if (v === 2) continue;
+        L.fillStyle = v === 1 ? 'rgba(9,12,17,0.52)' : 'rgba(4,6,10,0.90)';
+        L.fillRect(x * TS, y * TS, TS, TS);
+      }
+      var canBlur = true; try { L.filter = 'blur(2px)'; canBlur = L.filter !== 'none'; L.filter = 'none'; } catch (e) { canBlur = false; }
+      L.globalCompositeOperation = 'destination-out';
+      if (canBlur) L.filter = 'blur(' + Math.round(TS * 0.26) + 'px)';
+      for (y = 0; y < Hh(); y++) for (x = 0; x < W(); x++) if (grid[y][x] === 2) { L.fillStyle = '#000'; L.beginPath(); L.arc(x * TS + TS / 2, y * TS + TS / 2, TS * 0.66, 0, TAU); L.fill(); }
+      for (y = 0; y < Hh(); y++) for (x = 0; x < W(); x++) if (grid[y][x] === 1) { L.fillStyle = 'rgba(0,0,0,0.40)'; L.beginPath(); L.arc(x * TS + TS / 2, y * TS + TS / 2, TS * 0.55, 0, TAU); L.fill(); }
+      L.filter = 'none'; L.globalCompositeOperation = 'source-over';
+      // smoky wisps, only where fog remains (source-atop)
+      L.globalCompositeOperation = 'source-atop';
+      for (var i = 0; i < 30; i++) {
+        var wx = ((hash(i, 1, 0) * BW) + Math.sin(time / 9000 + i) * 30 + BW) % BW, wy = ((hash(i, 2, 0) * BH) + Math.cos(time / 11000 + i * 1.7) * 20 + BH) % BH, wr = TS * (1.2 + hash(i, 3, 0) * 1.6);
+        var rg = L.createRadialGradient(wx, wy, 0, wx, wy, wr); rg.addColorStop(0, 'rgba(125,140,155,0.17)'); rg.addColorStop(1, 'rgba(125,140,155,0)');
+        L.fillStyle = rg; L.beginPath(); L.arc(wx, wy, wr, 0, TAU); L.fill();
+      }
+      L.globalCompositeOperation = 'source-over';
+      ctx.drawImage(fogLayer, g.BX, g.BY);
+    } else {
+      for (y = 0; y < Hh(); y++) for (x = 0; x < W(); x++) { var v4 = grid[y][x]; if (v4 === 2) continue; ctx.fillStyle = v4 === 1 ? 'rgba(9,12,17,0.52)' : 'rgba(4,6,10,0.90)'; ctx.fillRect(g.BX + x * TS, g.BY + y * TS, TS, TS); }
+    }
+    ctx.restore();
+    if (o.ghosts !== false) drawGhosts(ctx, G, side, g);
+  }
+  function drawGhosts(ctx, G, side, g) {
+    var t = T(G), tp = G.tp || 0;
+    visibleEnemiesFor(side, G).forEach(function (q) {
+      if (!q.ghost) return;
+      var age = tp - ((t.last[side][q.id] || {}).tp || 0); if (age > CFG.ghostMaxAge) return;
+      var cx = g.BX + q.x * g.TS + g.TS / 2, cy = g.BY + q.y * g.TS + g.TS / 2, a = 0.8 - age * 0.22;
+      ctx.save(); ctx.globalAlpha = Math.max(0.3, a);
+      ctx.setLineDash([4, 4]); ctx.strokeStyle = '#e0956f'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, g.TS * 0.36, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+      ctx.strokeStyle = 'rgba(224,149,111,0.85)'; ctx.beginPath(); ctx.moveTo(cx - 6, cy); ctx.lineTo(cx + 6, cy); ctx.moveTo(cx, cy - 6); ctx.lineTo(cx, cy + 6); ctx.stroke();
+      ctx.fillStyle = '#f0cdb8'; ctx.font = 'bold 9px "Trebuchet MS", Verdana, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('LAST SEEN' + (age ? ' -' + age : ''), cx, cy - g.TS * 0.36 - 7);
+      ctx.restore();
+    });
+  }
+  /** Minimap: tints the visibility grid. o: {x0,y0,ts,side}. 0 unseen = dark, 1 explored = dim, 2 visible = clear. */
+  function drawMinimap(ctx, G, o) {
+    o = o || {}; var side = o.side !== undefined ? o.side : viewSide(G); if (side == null || !fogOn(G)) return;
+    var grid = visibleGrid(G, side), ts = o.ts || 8;
+    for (var y = 0; y < Hh(); y++) for (var x = 0; x < W(); x++) { var v = grid[y][x]; if (v === 2) continue; ctx.fillStyle = v === 1 ? 'rgba(5,8,12,0.45)' : 'rgba(3,5,8,0.85)'; ctx.fillRect(o.x0 + x * ts, o.y0 + y * ts, ts, ts); }
+  }
+
+  /* ---------- registration ---------- */
+  function register(c, opts) {
+    core = c || null; ropts = opts || {};
+    if (core) core.terrain = api;
+    return api;
+  }
+  var api = {
+    VERSION: VERSION, CFG: CFG, register: register,
+    initMatch: initMatch, sync: sync, state: function (G) { return T(G); },
+    isDestructibleOn: isDestructibleOn, isFogOn: isFogOn, destructibleOn: destructibleOn, fogOn: fogOn, setMatchOption: setMatchOption, setSetting: setSetting,
+    cellState: cellState, flagWall: flagWall, flagDestructible: flagDestructible, coverTilesFor: coverTilesFor, isHeavyWeapon: isHeavyWeapon,
+    damageCover: damageCover, blast: blast, onShot: onShot, onFrag: onFrag, onBlastAttack: onBlastAttack,
+    previewCoverAfter: previewCoverAfter, previewShotCover: previewShotCover,
+    moveCostInto: moveCostInto, isRubble: isRubble, los: los,
+    updateFog: updateFog, visibleGrid: visibleGrid, isVisible: isVisible, isExplored: isExplored, visibleEnemiesFor: visibleEnemiesFor, viewSide: viewSide, unitHiddenFor: unitHiddenFor,
+    serialize: serialize, restore: restore,
+    drawDamage: drawDamage, drawFog: drawFog, drawGhosts: drawGhosts, drawMinimap: drawMinimap
+  };
+  root.SkirmishTerrain = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
 </script><script>
 /* =====================================================================
    PROJECT SKIRMISH  -  Star-Gate Showdown
@@ -7336,7 +7891,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.7.0';
+var VERSION = '0.7.1';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
@@ -7782,6 +8337,7 @@ function startMatch(cfg) {
     });
   }
   applyTutorial(); packSetup(); applyCampaignToUnits(); armApplyMatch();
+  if (TRN()) { try { TRN().initMatch(G); TRN().updateFog(G); } catch (e) { if (typeof console !== "undefined") console.warn("terrain init", e); } }
   S.screen = 'game'; S.pause = false; startMusic();
   addLog('Battle start! Mission: ' + M.name + '. ' + M.goal, '#ffd76a');
   metaEmit('match_start', { mode: cfg.mode, faction: f0, enemyFaction: f1, diff: G.diff, mission: variant, map: mapDef.id, campaign: cfg.campaign ? (CAMP_IDX ? 'ember' : 'lantern') : null, realDice: !!settings.realDice, realDiceAI: !!settings.realDiceAI, tutorial: !!cfg.tutorial, humanSides: [0, 1].filter(function (s) { return G.sides[s].human; }) });
@@ -7802,6 +8358,7 @@ async function runTurningPoint(tok) {
   G.units.forEach(function (u) { if (!u.down) { u.ready = true; u.st.shout = false; u.st.scrapUsed = false; u.st.watch = false; } });
   G.sides.forEach(function (sd) { sd.cp = Math.min(RULES.cpCap, sd.cp + (G.tp === 1 ? RULES.cpStart : RULES.cpPerRound)); sd.focusUsed = false; sd.tacticUsed = false; });
   armHook('onTurningPointStart', G, armC());
+  trnFog();
   G.phase = 'busy';
   banner('TURNING POINT ' + G.tp + ' of ' + RULES.rounds, 'Roll for initiative!', '#ffd76a', 1500); SFX.turn();
   await sleep(900); if (!alive2(tok)) return;
@@ -7861,7 +8418,7 @@ function beginActivation(u) {
   u.slowedNow = u.st.slowed > 0; u.st.slowed = 0;
   G.amode = 'auto'; G.target = null; G.preview = null;
   addLog(faction(u.side).short + ' ' + u.name + ' (' + u.role + ') activates.', faction(u.side).color);
-  armHook('onActivationStart', u, G); G.gearSel = null; armAiGear(u);
+  armHook('onActivationStart', u, G); G.gearSel = null; armAiGear(u); trnFog();
 }
 function finishActivation(tok) {
   var u = G.active;
@@ -8151,7 +8708,7 @@ var ACTIONS = [
   { id: 'end', name: 'End', key: 'X', ap: 0, tip: 'End this operative\'s activation.' }
 ];
 function adjacentEnemies(u, x, y) { if (x === undefined) { x = u.x; y = u.y; } return enemiesOf(u).filter(function (e) { return cheb(e.x, e.y, x, y) === 1; }); }
-function shootTargets(u, x, y, o) { if (x === undefined) { x = u.x; y = u.y; } if (!u.d.ranged) return []; return enemiesOf(u).filter(function (e) { return shotCheck(u, x, y, e).ok; }); }
+function shootTargets(u, x, y, o) { if (x === undefined) { x = u.x; y = u.y; } if (!u.d.ranged) return []; return enemiesOf(u).filter(function (e) { if (trnHidden(e, u.side, true)) return false; return shotCheck(u, x, y, e).ok; }); }
 function interactOptions(u, x, y) {
   if (x === undefined) { x = u.x; y = u.y; }
   if (G.pm) packSync(u.side);
@@ -8246,7 +8803,7 @@ async function doMove(u, x, y, dash, tok) {
   for (var i = 0; i < path.length; i++) {
     var nx = path[i][0], ny = path[i][1];
     if (tileAt(nx, ny) === 'D') { G.grid[ny][nx] = 'd'; addLog(u.name + ' opens a door.', '#b0bec5'); SFX.build(); }
-    var sx = u.x, sy = u.y; u.x = nx; u.y = ny;
+    var sx = u.x, sy = u.y; u.x = nx; u.y = ny; trnFog();
     var t0 = clock, dur = 150;
     while (clock - t0 < dur) { var f = (clock - t0) / dur, e = f < 0.5 ? 2 * f * f : 1 - 2 * (1 - f) * (1 - f); u.px = sx + (nx - sx) * e; u.py = sy + (ny - sy) * e; u.hop = Math.sin(f * Math.PI) * 4; await sleep(16); if (!alive2(tok)) return false; }
     u.px = nx; u.py = ny; u.hop = 0; SFX.step();
@@ -8298,6 +8855,7 @@ async function resolveShot(att, def, o, tok) {
   if (o.suppress && hits > r.blocked && !(def.d.ability && def.d.ability.id === 'unstoppable')) { def.st.slowed = 1; floatText(def.x, def.y - 0.6, 'SLOWED', '#80deea'); addLog(def.name + ' is Slowed (-2 move next activation).', '#80deea'); }
   if (r.dmg) { SFX.hit(); applyDamage(def, r.dmg, att, r.hitsC > 0 && r.landC > 0); } else if (hits) SFX.block(); else SFX.bad();
   armHook('afterAttack', att, def, p, r, { kind: 'shoot', watch: o.watch, suppress: o.suppress, G: G, C: armC() });
+  if (TRN()) { try { var TC = armC(); TRN().onShot(G, att, def, p, r, { watch: !!o.watch }, TC); TRN().onBlastAttack(G, def, p, r, { watch: !!o.watch }, TC); } catch (e) {} }
   metaEmit('attack', { attackerSide: att.side, attacker: att.name, attackerId: att.d.id, kind: o.watch ? 'watch' : o.suppress ? 'suppress' : 'shoot', hits: r.hitsN, crits: r.hitsC, damage: r.dmg, hit: r.dmg > 0, distance: cheb(att.x, att.y, def.x, def.y), attackerHuman: G.sides[att.side].human && !S.autopilot });
   if (!o.watch) spendAttackBuffs(att);
   await sleep(600);
@@ -8388,6 +8946,7 @@ async function perform(u, act, arg, tok) {
     if (T.id === 'loudCharge') { u.st.loud = true; floatText(u.x, u.y - 0.5, 'LOUD CHARGE!', '#ffcc80', true); }
     addLog(faction(u.side).short + ' uses ' + T.name + ': ' + T.text, '#80deea');
   }
+  trnFog();
   if (!alive2(tok)) return true;
   G.phase = G.sides[u.side].human && !S.autopilot ? 'act' : 'ai';
   if (checkElimination()) return true;
@@ -8414,7 +8973,7 @@ function evFight(u, e, hypoMoved, D) {
 }
 function dangerAt(u, x, y, hide) {
   var dsum = 0;
-  enemiesOf(u).forEach(function (e) {
+  aiEnemiesOf(u).forEach(function (e) {
     var w = e.d.ranged, dist = cheb(e.x, e.y, x, y);
     if (w && dist <= w.range + 1 && canSee(e.x, e.y, x, y)) {
       var cv = coverFrom(e.x, e.y, x, y, e).type;
@@ -8453,7 +9012,7 @@ function objectiveValue(u, x, y) {
     else v -= Math.max(0, cheb(x, y, A.carrier.x, A.carrier.y) - 2) * 0.25;
   }
   // brawlers like to get close; everyone drifts toward the fight a little
-  var ne = 99; enemiesOf(u).forEach(function (e) { ne = Math.min(ne, cheb(e.x, e.y, x, y)); });
+  var ne = 99; aiEnemiesOf(u).forEach(function (e) { ne = Math.min(ne, cheb(e.x, e.y, x, y)); });
   var melee = !u.d.ranged || (u.d.melee && u.d.melee.dice >= 5);
   if (ne < 99) v -= ne * (melee ? 0.4 : 0.06);
   // snipers like high ground
@@ -8479,11 +9038,11 @@ function planFor(u, D) {
     // move then shoot
     if (canShootOrder) {
       var best = null;
-      enemiesOf(u).forEach(function (e) { if (shotCheck(u, x, y, e).ok) { var s = evShot(u, x, y, e, { hypoMoved: moved }, D); if (!best || s > best.s) best = { e: e, s: s }; } });
+      aiEnemiesOf(u).forEach(function (e) { if (shotCheck(u, x, y, e).ok) { var s = evShot(u, x, y, e, { hypoMoved: moved }, D); if (!best || s > best.s) best = { e: e, s: s }; } });
       if (best) plans.push({ steps: moved ? [{ a: 'move', x: x, y: y }, { a: 'shoot', t: best.e }] : [{ a: 'shoot', t: best.e }], hide: false, score: best.s + pv(x, y, false) });
       if (curShot && moved) plans.push({ steps: [{ a: 'shoot', t: curShot.e }, { a: 'move', x: x, y: y }], hide: false, score: curShot.s + pv(x, y, false) - 0.2 });
       if (D.watch && !best && moved) {
-        var lanes = enemiesOf(u).filter(function (e) { return e.ready && cheb(e.x, e.y, x, y) <= u.d.ranged.range + e.d.move; }).length;
+        var lanes = aiEnemiesOf(u).filter(function (e) { return e.ready && cheb(e.x, e.y, x, y) <= u.d.ranged.range + e.d.move; }).length;
         if (lanes) plans.push({ steps: [{ a: 'move', x: x, y: y }, { a: 'watch' }], hide: false, score: pv(x, y, false) + Math.min(3, lanes) * 1.1 });
       }
     }
@@ -8517,7 +9076,7 @@ function planFor(u, D) {
     if (A.id === 'patch') { var hurt = [u].concat(friendsOf(u)).filter(function (f) { return cheb(f.x, f.y, u.x, u.y) <= 1 && f.maxHp - f.hp >= 3; }); if (hurt.length) { hurt.sort(function (a, b) { return a.hp / a.maxHp - b.hp / b.maxHp; }); plans.push({ steps: [{ a: 'ability', t: hurt[0] }], hide: true, score: Math.min(A.heal, hurt[0].maxHp - hurt[0].hp) * 1.4 + pv(u.x, u.y, true) + (injured(hurt[0]) ? 2 : 0) }); } }
     if (A.id === 'inspire') { var fr = friendsOf(u).filter(function (f) { return f.ready && cheb(f.x, f.y, u.x, u.y) <= A.range && shootTargets(f).length; }); if (fr.length) plans.push({ steps: [{ a: 'ability', t: fr[0] }], hide: !curShot, score: 2.5 + pv(u.x, u.y, !curShot) + (curShot ? curShot.s * 0.0 : 0) }); }
     if (A.id === 'shout') { var nf = friendsOf(u).filter(function (f) { return f.ready && cheb(f.x, f.y, u.x, u.y) <= A.range; }).length; if (nf >= 2) tiles.slice(0, 1).forEach(function () { plans.push({ steps: [{ a: 'ability', t: u }], hide: true, score: nf * 1.0 + pv(u.x, u.y, true) }); }); }
-    if (A.id === 'barricade') { var dz = dangerAt(u, u.x, u.y, false); if (dz > 2.5) { var spots = abilityTargets(u); var bestS = null; spots.forEach(function (s) { var near = enemiesOf(u).reduce(function (m, e) { var dd = Math.hypot(e.x - s.x, e.y - s.y) + Math.hypot(e.x - u.x, e.y - u.y) * -1; return Math.min(m, dd); }, 99); if (!bestS || near < bestS.n) bestS = { s: s, n: near }; }); if (bestS) plans.push({ steps: [{ a: 'ability', t: bestS.s }], hide: true, score: pv(u.x, u.y, true) + dz * 0.5 }); } }
+    if (A.id === 'barricade') { var dz = dangerAt(u, u.x, u.y, false); if (dz > 2.5) { var spots = abilityTargets(u); var bestS = null; spots.forEach(function (s) { var near = aiEnemiesOf(u).reduce(function (m, e) { var dd = Math.hypot(e.x - s.x, e.y - s.y) + Math.hypot(e.x - u.x, e.y - u.y) * -1; return Math.min(m, dd); }, 99); if (!bestS || near < bestS.n) bestS = { s: s, n: near }; }); if (bestS) plans.push({ steps: [{ a: 'ability', t: bestS.s }], hide: true, score: pv(u.x, u.y, true) + dz * 0.5 }); } }
     if (A.id === 'suppress' && curShot) plans.push({ steps: [{ a: 'ability', t: curShot.e }], hide: false, score: curShot.s * 0.8 + 1.2 + pv(u.x, u.y, false) });
   }
   plans.forEach(function (p) { p.score += (mrand() - 0.5) * 2 * D.noise; });
@@ -8671,12 +9230,15 @@ function drawBoard() {
   // raised terrain and units together, sorted by row
   var objs = [];
   for (var y3 = 0; y3 < GH; y3++) for (var x3 = 0; x3 < GW; x3++) { var t3 = G.grid[y3][x3]; if (t3 === 'c' || t3 === '#' || t3 === 'D' || t3 === 'd' || t3 === 'T') objs.push({ y: y3, x: x3, t: t3 }); }
-  G.units.forEach(function (u) { if (u.down) drawDownMarker(u); else objs.push({ y: u.py + 0.01, u: u }); });
+  var VS = TRN() && TRN().fogOn(G) ? TRN().viewSide(G) : null;
+  G.units.forEach(function (u) { if (VS !== null && VS !== undefined && trnHidden(u, VS)) return; if (u.down) drawDownMarker(u); else objs.push({ y: u.py + 0.01, u: u }); });
   objs.sort(function (a, b) { return a.y - b.y; });
   objs.forEach(function (o) { if (o.u) drawUnit(o.u); else drawProp(o.x, o.y, o.t); });
   drawArtifact();
+  if (TRN()) { try { TRN().drawDamage(ctx, G, { BX: BX, BY: BY, TS: TS }); drawDamageBold(); } catch (e) {} }
   drawLOS();
   drawPuffs(); drawFloats();
+  if (TRN() && TRN().fogOn(G)) { try { TRN().drawFog(ctx, G, { BX: BX, BY: BY, TS: TS, time: clock }); } catch (e) {} }
   ctx.restore();
 }
 function drawDownMarker(u) {
@@ -8800,6 +9362,7 @@ function drawHighlights() {
       ctx.strokeStyle = '#fff'; ctx.lineWidth = 3; ctx.setLineDash([2, 6]); ctx.beginPath(); var c0 = centerPx(u.x, u.y); ctx.moveTo(c0[0], c0[1]); path.forEach(function (q) { var c = centerPx(q[0], q[1]); ctx.lineTo(c[0], c[1]); }); ctx.stroke(); ctx.setLineDash([]);
       var seen = 0, bestCover = 'heavy';
       enemiesOf(u).forEach(function (e) {
+        if (trnHidden(e, u.side, true)) return;
         if (e.d.ranged && cheb(e.x, e.y, h.x, h.y) <= e.d.ranged.range && canSee(e.x, e.y, h.x, h.y)) {
           var cv = coverFrom(e.x, e.y, h.x, h.y, e).type; seen++;
           if (!cv) bestCover = null; else if (cv === 'light' && bestCover) bestCover = 'light';
@@ -9901,7 +10464,7 @@ async function planExecute() {
 function planInfo() {
   // cover at the ghost tile vs each enemy that can see it, and Watch lines crossed by planned paths
   var P = G.plan, u = P.u, out = [];
-  enemiesOf(u).forEach(function (e) { if (!e.d.ranged) return; var sc = shotCheck(e, e.x, e.y, u, u.x, u.y); if (sc.ok || (sc.cover && canSee(e.x, e.y, u.x, u.y))) out.push(e.name.split(' ').pop() + ': ' + (sc.cover && sc.cover.type ? sc.cover.type + ' cover' : 'no cover')); });
+  enemiesOf(u).forEach(function (e) { if (!e.d.ranged || trnHidden(e, u.side, true)) return; var sc = shotCheck(e, e.x, e.y, u, u.x, u.y); if (sc.ok || (sc.cover && canSee(e.x, e.y, u.x, u.y))) out.push(e.name.split(' ').pop() + ': ' + (sc.cover && sc.cover.type ? sc.cover.type + ' cover' : 'no cover')); });
   var wl = [];
   P.steps.forEach(function (s) { if (!s.path) return; enemiesOf(u).forEach(function (w) { if (!w.st.watch || wl.indexOf(w.name) >= 0) return; if (s.path.some(function (q) { return shotCheck(w, w.x, w.y, u, q[0], q[1]).ok; })) wl.push(w.name); }); });
   return { cover: out, watch: wl };
@@ -9920,6 +10483,7 @@ function drawPlan() {
   var spent = P.snap.ap - u.ap; lines.push('AP: ' + spent + ' planned, ' + Math.max(0, u.ap) + ' left');
   if (info.cover.length) lines.push('At the ghost: ' + info.cover.join(', ')); else lines.push('At the ghost: no enemy can shoot it');
   if (info.watch.length) lines.push('WARNING: path crosses Watch of ' + info.watch.join(', '));
+  trnPlanLines(P).forEach(function (l) { lines.push(l); });
   var w = 330, x = BX + 6, y = BY + 40, ls = []; lines.forEach(function (l) { wrap(l, w - 24, 12).forEach(function (q) { ls.push(q); }); });
   var h = 64 + ls.length * 15;
   ctx.save(); ctx.globalAlpha = 0.95; panel(x, y, w, h); ctx.restore();
@@ -10041,7 +10605,7 @@ function armGear(u) { if (!u || !ARM() || !G) return []; return armHook('gearAct
 function armAiGear(u) {
   if (!ARM() || !G || !u || (G.sides[u.side].human && !S.autopilot)) return;
   var C = armC(), g = armHook('aiGearSuggestion', u, G, C);
-  if (g) { var res = armHook('useGear', u, g.gear, g.target, G, C); if (res && res.ok) armFx(u, g.gear, g.target); }
+  if (g) { var res = armHook('useGear', u, g.gear, g.target, G, C); if (res && res.ok) armFx(u, g.gear, g.target); if (res && res.ok && g.gear === 'frag' && TRN()) { try { TRN().onFrag(G, g.target, C); } catch (e) {} } }
 }
 function armFx(u, gid, target) {
   if (gid === 'frag' && target) { SFX.boom ? SFX.boom() : SFX.hit(); G.shake = { t: clock, mag: 5 }; for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) G.puffs.push({ x: target.x + dx, y: target.y + dy, t: clock, col: '#bfa47a', small: true }); }
@@ -10067,6 +10631,7 @@ function armPickGear(id) {
 function armUseGear(u, arg) {
   var res = armHook('useGear', u, arg.id, arg.target, G, armC());
   if (res && res.ok) armFx(u, arg.id, arg.target); else if (res) whyMsg(res.why || 'Cannot use that now.');
+  if (res && res.ok && arg.id === 'frag' && TRN()) { try { TRN().onFrag(G, arg.target, armC()); } catch (e) {} }
   return res;
 }
 function armClickTile(x, y) {
@@ -10099,6 +10664,56 @@ function armGearButton(id) {
   if (!humanCanAct() || coopBlocked()) return true;
   armPickGear(id.slice(5)); return true;
 }
+
+/* ---------- v0.7.1: terrain pack glue (packs/terrain.js, see packs/TERRAIN-README.md) ---------- */
+function TRN() { return typeof window !== 'undefined' && window.SkirmishTerrain ? window.SkirmishTerrain : null; }
+function trnFog() { var T = TRN(); if (T && G && G.terrain) { try { T.updateFog(G); } catch (e) {} } }
+/* hidden from 'side' by fog? humanOnly: only hide when that side is a human player */
+function trnHidden(u, side, humanOnly) {
+  var T = TRN(); if (!T || !G || !G.terrain || !u || u.side === side) return false;
+  try { if (!T.fogOn(G)) return false; if (humanOnly && !(G.sides[side] && G.sides[side].human && !S.autopilot)) return false; return !!T.unitHiddenFor(G, u, side); } catch (e) { return false; }
+}
+/* the built-in AI only knows enemies it can see when fog is on */
+function aiEnemiesOf(u) {
+  var L = enemiesOf(u), T = TRN();
+  if (!T || !G || !G.terrain) return L;
+  try { if (!T.fogOn(G)) return L; var vis = {}; T.visibleEnemiesFor(u.side, G).forEach(function (k) { if (k.visible) vis[k.id] = 1; }); return L.filter(function (e) { return vis[e.id]; }); } catch (e) { return L; }
+}
+/* stronger, easier-to-read damage marks on top of the pack's subtle cracks */
+function drawDamageBold() {
+  var T = TRN(); if (!T || !G || !G.terrain) return;
+  var t = G.terrain.cells || {};
+  for (var k in t) {
+    var p = k.split(','), x = +p[0], y = +p[1], cs = T.cellState(G, x, y);
+    if (!cs || !cs.damaged || !cs.level) continue;
+    var px = BX + x * TS, py = BY + y * TS, max = cs.kind === 'heavy' ? 5 : 2, frac = cs.kind === 'heavyDown' ? 0.75 : 1 - cs.hp / max;
+    var top = cs.kind === 'heavy' ? py - 12 : py;
+    // jagged crack lines: dark outline + bright core so they read on any floor
+    var seed = x * 31 + y * 17, n = 1 + Math.round(frac * 3);
+    for (var i = 0; i < n; i++) {
+      var sx = px + 6 + ((seed * (i + 3)) % (TS - 12)), sy = top + 4, pts = [[sx, sy]];
+      for (var j = 1; j <= 4; j++) pts.push([sx + (((seed + j * 7 + i * 11) % 13) - 6), sy + j * (TS - 10) / 4]);
+      [['rgba(10,8,6,0.95)', 4], ['rgba(255,196,120,0.9)', 1.4]].forEach(function (st) { ctx.strokeStyle = st[0]; ctx.lineWidth = st[1]; ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]); pts.slice(1).forEach(function (q) { ctx.lineTo(q[0], q[1]); }); ctx.stroke(); });
+    }
+    // damage frame + HP pips
+    ctx.strokeStyle = frac >= 0.6 ? 'rgba(230,110,60,0.95)' : 'rgba(232,195,106,0.9)'; ctx.lineWidth = 2; ctx.setLineDash([5, 3]);
+    ctx.strokeRect(px + 2, top + 2, TS - 4, TS - 4); ctx.setLineDash([]);
+    var hpMax = cs.kind === 'heavyDown' ? 2 : max, bw = 7;
+    rr(px + TS / 2 - (hpMax * (bw + 2)) / 2 - 3, py + TS - 11, hpMax * (bw + 2) + 4, 9, 3, 'rgba(0,0,0,0.75)');
+    for (var q = 0; q < hpMax; q++) rr(px + TS / 2 - (hpMax * (bw + 2)) / 2 - 1 + q * (bw + 2), py + TS - 9, bw, 5, 1, q < cs.hp ? '#e8c36a' : '#4a3d30');
+  }
+}
+function trnPlanLines(P) {
+  var T = TRN(), out = []; if (!T || !G.terrain || !T.destructibleOn(G)) return out;
+  P.steps.forEach(function (s) {
+    if (s.a !== 'shoot' || !s.arg || !s.arg.d) return;
+    try { var pc = T.previewShotCover(G, P.u, P.u.x, P.u.y, s.arg, s.arg.x, s.arg.y, P.u.d.ranged); if (pc) out.push('Cover at ' + s.arg.name + ': ' + pc.level + ' (' + pc.hp + ' HP)' + (pc.alwaysChip ? ', heavy weapon chips it every shot' : pc.strayChance ? ', a miss chips it ' + Math.round(pc.strayChance * 100) + '%' : '')); } catch (e) {}
+  });
+  return out;
+}
+function trnSave() { var T = TRN(); return T && G && G.terrain ? T.serialize(G) : null; }
+function trnRestore(data) { var T = TRN(); if (T && G && data) T.restore(G, data); }
+
 
 /* ---------- player input ---------- */
 function humanCanAct() { return G && !G.over && !S.pause && G.phase === 'act' && G.active && G.sides[G.active.side].human && !S.autopilot; }
@@ -10433,7 +11048,7 @@ function playtestMap(entry, ctx) {
 }
 function openArmory(o) { return armoryHost.openArmory ? armoryHost.openArmory(o) : false; }
 var API = {
-  playtestMap: playtestMap, openMapEditor: function (o) { return openMapEditor(o); },
+  playtestMap: playtestMap, terrainSave: function () { return trnSave(); }, terrainRestore: function (d) { trnRestore(d); }, openMapEditor: function (o) { return openMapEditor(o); },
   openArmory: openArmory, armoryOpen: function () { return armoryHost.armoryOpen ? armoryHost.armoryOpen() : false; },
   destroy: function () { destroyed = true; stopMusic(); cancelAnimationFrame(raf); keyTarget.removeEventListener('keydown', onKey); canvas.removeEventListener('pointermove', onMove); canvas.removeEventListener('pointerdown', onDown); canvas.removeEventListener('contextmenu', onCtx); try { if (AC) AC.close(); } catch (e) {} },
   version: VERSION,

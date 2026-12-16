@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "file": "ProjectSkirmish.html",
-  "sha256": "5990fa9595d2737f858f45cb604a47f0aa5d727b1f715c60d8b962fbac1b956d",
-  "notes": "v0.7.0: Armory pack (loadouts, wargear, Gear action, AI gear use; Shroud Cloak and Pulse Scanner names), Map Editor pack (custom maps in Kill zone list, playtest + back to editor), campaign code keeps retry count"
+  "sha256": "f0254f32468070d8724e5baacc18b1660f955cfc2e8d1f4b3ebd807c3be5f9b7",
+  "notes": "v0.7.1: Terrain pack (destructible cover with bold crack marks, optional fog of war with fair AI, plan-mode cover preview)"
 }
