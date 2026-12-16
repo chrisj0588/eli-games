@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "file": "ProjectSkirmish.html",
-  "sha256": "f0254f32468070d8724e5baacc18b1660f955cfc2e8d1f4b3ebd807c3be5f9b7",
-  "notes": "v0.7.1: Terrain pack (destructible cover with bold crack marks, optional fog of war with fair AI, plan-mode cover preview)"
+  "sha256": "a3f8a099f3f2e2da281617cabe629d77c6105c2eb797a8bd8d9b61513fd8f04a",
+  "notes": "v0.8.0: Random Skirmish (seeded symmetric kill zones, random mission, random kill teams in a points budget, RS seed codes), 3 new medals, painted theme floors, raised high ground, team glow"
 }

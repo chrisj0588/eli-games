@@ -3863,6 +3863,9 @@ root.SkirmishAI = {
   // ------------------------------------------------------------------ achievements
   var ACH = [
     { id: 'first_deployment', name: 'First Deployment', desc: 'Complete your first engagement.', cat: 'Service' },
+    { id: 'uncharted_ground', name: 'Uncharted Ground', desc: 'Finish a Random Skirmish.', cat: 'Service' },
+    { id: 'against_the_odds', name: 'Against the Odds', desc: 'Win a Random Skirmish against the computer on Hard.', cat: 'Service' },
+    { id: 'signal_received', name: 'Signal Received', desc: 'Deploy on a Random Skirmish loaded from a shared seed code.', cat: 'Service' },
     { id: 'first_victory', name: 'First Victory', desc: 'Win an engagement.', cat: 'Service' },
     { id: 'first_contact', name: 'First Contact', desc: 'Put an enemy operative out of action.', cat: 'Service' },
     { id: 'confirmed_kills_10', name: 'Confirmed Kills', desc: 'Put 10 enemy operatives out of action across your career.', cat: 'Service', goal: 10, prog: 'kills' },
@@ -7891,7 +7894,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.7.1';
+var VERSION = '0.8.0';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
@@ -8473,6 +8476,7 @@ function endGame(why) {
   else if (v0 !== v1) { w = v0 > v1 ? 0 : 1; reason = 'scored the most Victory Points!'; }
   else { var a0 = alive(0).length, a1 = alive(1).length; if (a0 !== a1) { w = a0 > a1 ? 0 : 1; reason = 'tied on VP but has more operatives standing!'; } else reason = 'Perfectly matched!'; }
   G.winner = w; G.winReason = reason; G.overT = clock;
+  rsMatchEnd(w);
   metaEmit('match_end', { winner: w, vp: [v0, v1], alive: [alive(0).length, alive(1).length], reason: why === 'elim' ? 'elim' : why, unitsLost: w >= 0 ? G.units.filter(function (q) { return q.side === w && q.down; }).length : 0, realDice: !!settings.realDice, coopKillers: G.cfg.mode === 'coop' ? [1, 2].filter(function (o) { return G.units.some(function (q) { return q.side === 0 && q.owner === o && q.stats.kos > 0; }); }) : [] });
   addLog(w < 0 ? 'It\'s a draw! ' + reason : faction(w).name + ' wins: ' + reason, '#ffd76a');
   SFX.win(); stopMusic(); S.screen = 'game';
@@ -9210,9 +9214,10 @@ function drawBoard() {
   if (SHAKE_ON && G.shake && clock - G.shake.t < 300) { var m = G.shake.mag * (1 - (clock - G.shake.t) / 300); ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m); }
   ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 10; rr(BX - 10, BY - 10, GW * TS + 20, GH * TS + 20, 12, '#5b4a3a'); ctx.restore();
   rr(BX - 4, BY - 4, GW * TS + 8, GH * TS + 8, 6, '#2c2f30');
+  var FI = floorImage(); if (FI) ctx.drawImage(FI, BX, BY);
   for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
     var px = BX + x * TS, py = BY + y * TS;
-    var fl = FLOORS[G.mapDef.theme] || FLOORS.default; ctx.fillStyle = (x + y) % 2 ? fl[0] : fl[1]; ctx.fillRect(px, py, TS, TS);
+    if (!FI) { var fl = FLOORS[G.mapDef.theme] || FLOORS.default; ctx.fillStyle = (x + y) % 2 ? fl[0] : fl[1]; ctx.fillRect(px, py, TS, TS); }
     if (x <= 2) { ctx.fillStyle = hexA(faction(0).color, 0.13); ctx.fillRect(px, py, TS, TS); }
     if (x >= GW - 3) { ctx.fillStyle = hexA(faction(1).color, 0.13); ctx.fillRect(px, py, TS, TS); }
   }
@@ -9222,8 +9227,8 @@ function drawBoard() {
   // flat terrain first
   for (var y2 = 0; y2 < GH; y2++) for (var x2 = 0; x2 < GW; x2++) {
     var t = G.grid[y2][x2], px2 = BX + x2 * TS, py2 = BY + y2 * TS;
-    if (t === 'h') { ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(px2 + 3, py2 + 5, TS, TS); ctx.fillStyle = '#8d9a7a'; ctx.fillRect(px2, py2 - 3, TS, TS); ctx.fillStyle = '#a6b38f'; ctx.fillRect(px2 + 2, py2 - 1, TS - 4, TS - 6); ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(px2 + 6, py2 + 3, 6, 6); }
-    if (t === 'r') { for (var k = 0; k < 6; k++) { var rx = px2 + 8 + ((k * 13 + x2 * 7) % 28), ry = py2 + 8 + ((k * 17 + y2 * 5) % 28); circ(rx + 1, ry + 2, 4, 'rgba(0,0,0,0.3)'); circ(rx, ry, 4, '#8b7d6b'); } }
+    if (t === 'h') drawHighTile(px2, py2, x2, y2);
+    if (t === 'r') drawRubbleTile(px2, py2, x2, y2);
   }
   drawObjectives(); drawPackMission();
   drawHighlights();
@@ -9293,6 +9298,7 @@ function drawUnit(u) {
   var A2u = art2();
   if (A2u && !u.down) {
     var face = u.side === 0 ? 0 : Math.PI; var ne = null, nd = 99; enemiesOf(u).forEach(function (e) { var dd = cheb(e.x, e.y, u.x, u.y); if (dd < nd) { nd = dd; ne = e; } }); if (ne) face = ne.x < u.x ? Math.PI : 0;
+    drawTeamGlow(u, x, y);
     if (clock - u.flash < 200) ctx.filter = 'brightness(1.8)';
     if (G.sides[u.side].faction === 'cogSwarm') ctx.filter = (ctx.filter && ctx.filter !== 'none' ? ctx.filter + ' ' : '') + 'grayscale(0.85) sepia(0.35) contrast(1.1)';
     A2u.drawOperative(ctx, x, y + 9, 15, artFaction(u.side), spriteRole(u.d), { facing: face, teamRing: (G.cfg.mode === 'coop' && u.side === 0 && G.sides[0].human) ? (u.owner === 1 ? '#7fd8ff' : '#ff9ad8') : false, done: spent, time: clock });
@@ -9674,9 +9680,10 @@ function drawTitle() {
   ctx.fillStyle = PAL.brass; ctx.fillRect(W / 2 - 260, 162, 520, 2);
   ttext('STAR-GATE SHOWDOWN', W / 2, 190, 22, PAL.brass, 'center', 8);
   text('Lantern Reach. Two kill teams. One gate. Four turning points.', W / 2, 225, 15, PAL.dim, 'center');
-  var bx = W / 2 - 170, by = 268, bw = 340, bh = 48, gap = 58;
-  by = 258;
+  var bx = W / 2 - 170, by = 258, bw = 340, bh = 44, gap = 52;
   button('m:campaign', bx, by, bw, bh, 'CAMPAIGN', { sub: camp ? 'Operation Lantern: mission ' + Math.min(camp.idx + 1, CAMPAIGN.missions.length) + ' of ' + CAMPAIGN.missions.length : 'Operation Lantern: 7 linked missions', col: '#4a3a20' });
+  by += gap;
+  button('m:random', bx, by, bw, bh, 'RANDOM SKIRMISH', { sub: 'Generated kill zone, mission and kill teams', col: '#4a3a20' });
   by += gap;
   button('m:vsai', bx, by, bw, bh, 'SKIRMISH VS COMPUTER', { sub: 'One battle against the AI', col: '#3a3123' });
   button('m:hotseat', bx, by + gap, bw, bh, 'TWO PLAYERS', { sub: 'Hotseat: share one screen', col: '#2f3438' });
@@ -10596,7 +10603,7 @@ function armHook(name) {
 }
 function armApplyMatch() {
   var A = ARM(); if (!A || !G) return;
-  try { A.applyToMatch(G); } catch (e) { if (typeof console !== 'undefined') console.warn('armory applyToMatch', e); }
+  try { if (G.cfg && G.cfg.loadouts) A.applyToMatch(G, G.cfg.loadouts); else A.applyToMatch(G); } catch (e) { if (typeof console !== 'undefined') console.warn('armory applyToMatch', e); }
   G.units.forEach(function (u) { if (u.d && u.d.hp && u.hp === u.maxHp && u.d.hp !== u.maxHp && !G.campaign) { /* keep core hp */ } });
 }
 function armMove(u, m, dash) { var r = armHook('modifyMove', u, m, dash, RULES.injuredMove); return typeof r === 'number' ? r : m; }
@@ -10714,6 +10721,287 @@ function trnPlanLines(P) {
 function trnSave() { var T = TRN(); return T && G && G.terrain ? T.serialize(G) : null; }
 function trnRestore(data) { var T = TRN(); if (T && G && data) T.restore(G, data); }
 
+/* ---------- v0.8: Random Skirmish generator + vivid board art ---------- */
+function rsRng(seed) { var a = seed >>> 0; return function () { a = (a + 0x6D2B79F5) >>> 0; var t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function rsCheck(seed) { var s = 7; for (var i = 0; i < 6; i++) s = (s * 31 + ((seed >>> (i * 5)) & 31) + i) % 32; return s; }
+function rsCode(seed) { var s = ''; for (var i = 5; i >= 0; i--) s += B32[(seed >>> (i * 5)) & 31]; return 'RS-' + s + '-' + B32[rsCheck(seed)]; }
+function rsDecode(code) {
+  var c = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (c.indexOf('RS') === 0) c = c.slice(2);
+  if (c.length !== 7) return null; var seed = 0;
+  for (var i = 0; i < 6; i++) { var v = B32.indexOf(c[i]); if (v < 0) return null; seed = seed * 32 + v; }
+  if (B32[rsCheck(seed)] !== c[6]) return null; return seed;
+}
+var RS_THEMES = ['city', 'ship', 'jungle', 'factory', 'canyon', 'ice', 'junk', 'temple'];
+var RS_THEME_NAME = { city: 'Ruined City', ship: 'Crashed Ship', jungle: 'Jungle', factory: 'Factory', canyon: 'Canyon', ice: 'Ice Base', junk: 'Junkyard', temple: 'Temple' };
+var RS_A = ['Ashfall', 'Iron', 'Cinder', 'Hollow', 'Grey', 'Black', 'Silent', 'Broken', 'Ember', 'Frost', 'Rust', 'Saint', 'Lantern', 'Vigil', 'Shattered', 'Red'];
+var RS_N = ['Crossing', 'Reach', 'Spire', 'Yard', 'Causeway', 'Bastion', 'Gate', 'Hold', 'Trench', 'Approach', 'Works', 'Sanctum', 'Verge', 'Deep', 'Line', 'Basin'];
+function rsMissions() { return Object.keys(MISSIONS).filter(function (k) { var M = MISSIONS[k]; return k !== 'tutorial' && !M.tutorial && !M.campaignOnly; }); }
+function rsConnected(def, mission) {
+  var ok = true;
+  [mission, 'capture'].forEach(function (m) {
+    var g = buildGrid(def, m), seen = {}, q = [[0, 0]]; seen['0,0'] = 1;
+    while (q.length) { var c = q.shift(); [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) { var x = c[0] + d[0], y = c[1] + d[1]; if (x < 0 || y < 0 || x >= GW || y >= GH || seen[x + ',' + y] || isBlockMove(g[y][x])) return; seen[x + ',' + y] = 1; q.push([x, y]); }); }
+    for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) if (!isBlockMove(g[y][x]) && !seen[x + ',' + y]) ok = false;
+  });
+  return ok;
+}
+/* one half (x 2..7) is designed, the other half is the 180-degree rotation: both teams get the same ground */
+function rsMap(R, mission, theme) {
+  for (var tries = 0; tries < 80; tries++) {
+    var g = []; for (var y = 0; y < GH; y++) { g.push([]); for (var x = 0; x < GW; x++) g[y].push('.'); }
+    var put = function (x, y, t) { if (x < 2 || x > 7 || y < 0 || y >= GH) return; g[y][x] = t; };
+    var feats = 6 + Math.floor(R() * 4);
+    // staging cover near the deployment zone
+    var sy = 1 + Math.floor(R() * 4); put(3, sy, 'c'); put(3, GH - 1 - sy - 2, R() < 0.5 ? 'c' : '#');
+    for (var k = 0; k < feats; k++) {
+      var x0 = 3 + Math.floor(R() * 5), y0 = Math.floor(R() * GH), r = R();
+      if (r < 0.22) { put(x0, y0, '#'); put(x0 + 1, y0, '#'); if (R() < 0.7) put(x0, y0 + 1, '#'); }           // L-shaped ruin
+      else if (r < 0.42) { var len = 2 + Math.floor(R() * 2), v = R() < 0.55; for (var i = 0; i < len; i++) put(v ? x0 : x0 + i, v ? y0 + i : y0, 'c'); } // barricade line
+      else if (r < 0.58) { put(x0, y0, 'h'); put(x0 + 1, y0, 'h'); put(x0, y0 + 1, 'h'); put(x0 + 1, y0 + 1, 'h'); if (R() < 0.6) put(x0 + 2, y0 + 1, 'c'); } // platform with a crate
+      else if (r < 0.72) { for (var j = 0; j < 3; j++) put(x0 + Math.floor(R() * 2), y0 + Math.floor(R() * 2), 'r'); } // rubble field
+      else if (r < 0.86) { put(x0, y0, 'c'); if (R() < 0.5) put(x0 + 1, y0 + 1, 'c'); }                                // scattered crates
+      else { put(x0, y0, '#'); put(x0, y0 + 1, 'c'); }                                                                  // pillar + crate
+    }
+    for (var yy = 0; yy < GH; yy++) for (var xx = 2; xx <= 7; xx++) g[GH - 1 - yy][GW - 1 - xx] = g[yy][xx];
+    // objectives: one mirrored pair forward, one mirrored pair near the centre line
+    var ax = 4 + Math.floor(R() * 2), ay = 1 + Math.floor(R() * 3), bx = 6 + Math.floor(R() * 2), by = 4 + Math.floor(R() * 4);
+    var pts = [[ax + 0.5, ay + 0.5], [GW - ax - 0.5, GH - ay - 0.5], [bx + 0.5, by + 0.5], [GW - bx - 0.5, GH - by - 0.5]];
+    var def = { id: 'rs-map', name: RS_A[Math.floor(R() * RS_A.length)] + ' ' + RS_N[Math.floor(R() * RS_N.length)], theme: theme, rows: g.map(function (r) { return r.join(''); }), points: pts, generated: true };
+    var core = buildGrid(def, mission), cover = 0;
+    for (var y2 = 0; y2 < GH; y2++) for (var x2 = 3; x2 < GW - 3; x2++) if ('c#'.indexOf(core[y2][x2]) >= 0) cover++;
+    if (cover < 10 || cover > 30) continue;
+    if (!rsConnected(def, mission)) continue;
+    return def;
+  }
+  return null;
+}
+/* random loadout inside a points budget, through the armory pack when it knows the faction */
+function rsLoadout(fid, budget, R) {
+  var A = ARM(); if (!A) return null;
+  try {
+    var L = A.defaultLoadout(fid); if (!L || !Object.keys(L.ops).length || !A.weaponsFor(Object.keys(L.ops)[0]).length) return null;
+    L.preset = 'custom';
+    var ops = Object.keys(L.ops), gear = A.EQUIPMENT.map(function (e) { return e.id; });
+    for (var n = 0; n < 60; n++) {
+      var op = ops[Math.floor(R() * ops.length)], T = JSON.parse(JSON.stringify(L)), o = T.ops[op];
+      if (R() < 0.55) { var W = A.weaponsFor(op), w = W[Math.floor(R() * W.length)]; if (!w) continue; o[w.slot] = w.id; }
+      else { o.gear = (o.gear || []).slice(); var gid = gear[Math.floor(R() * gear.length)]; if (o.gear.indexOf(gid) >= 0) continue; o.gear.push(gid); }
+      var v = A.validate(T, fid), tc = A.teamCost(T);
+      if (v.ok && (tc.total || 0) <= budget) L = T;
+    }
+    return L;
+  } catch (e) { return null; }
+}
+function rsGenerate(seed) {
+  seed = seed >>> 0 & 0x3fffffff;
+  var R = rsRng(seed * 2654435761 + 12345), fk = Object.keys(FACTIONS);
+  var f0 = fk[Math.floor(R() * fk.length)], f1 = fk.filter(function (k) { return k !== f0; })[Math.floor(R() * (fk.length - 1))];
+  var ms = rsMissions(), mission = ms[Math.floor(R() * ms.length)];
+  var theme = RS_THEMES[Math.floor(R() * RS_THEMES.length)];
+  var mapDef = rsMap(R, mission, theme);
+  if (!mapDef) { mission = 'capture'; mapDef = rsMap(R, mission, theme) || MAPS[0]; }
+  var budget = [6, 8, 10, 12][Math.floor(R() * 4)];
+  var L0 = rsLoadout(f0, budget, R), L1 = rsLoadout(f1, budget, R);
+  mapDef.id = 'rs-' + rsCode(seed).slice(3, 9).toLowerCase();
+  return { seed: seed, code: rsCode(seed), factions: [f0, f1], mission: mission, theme: theme, map: mapDef, budget: budget, loadouts: { 0: L0, 1: L1 }, swapped: false };
+}
+function rsNewSeed() { return Math.floor(Math.random() * 0x3fffffff); }
+var RS = null, RS_MODES = [['solo', 'VS COMPUTER'], ['hotseat', 'TWO PLAYERS'], ['coop', 'CO-OP VS COMPUTER'], ['aivai', 'AI VS AI']], RS_DIFFS = ['easy', 'normal', 'hard'];
+function rsOpen(seed, fromCode) { RS = rsGenerate(seed === undefined ? rsNewSeed() : seed); RS.fromCode = !!fromCode; S.rsMode = S.rsMode || 0; S.rsDiff = S.rsDiff === undefined ? 1 : S.rsDiff; S.screen = 'random'; S.focusId = null; }
+function rsStart() {
+  if (!RS) return;
+  var sw = RS.swapped, f0 = RS.factions[sw ? 1 : 0], f1 = RS.factions[sw ? 0 : 1];
+  var idx = MAPS.map(function (m) { return m.id; }).indexOf(RS.map.id); if (idx >= 0) MAPS.splice(idx, 1);
+  for (var mi = MAPS.length - 1; mi >= 0; mi--) if (MAPS[mi].id && String(MAPS[mi].id).indexOf('rs-') === 0) MAPS.splice(mi, 1);
+  MAPS.push(RS.map);
+  var mode = RS_MODES[S.rsMode][0];
+  if (RS.fromCode) metaEmit('achievement_unlock', { id: 'signal_received' });
+  metaEmit('random_skirmish_start', { code: RS.code, mission: RS.mission, factions: [f0, f1] });
+  startMatch({ mode: mode, faction: f0, enemy: f1, diff: RS_DIFFS[S.rsDiff], mission: RS.mission, map: RS.map.id, random: RS.code, loadouts: { 0: RS.loadouts[sw ? 1 : 0], 1: RS.loadouts[sw ? 0 : 1] } });
+}
+function rsMatchEnd(w) {
+  if (!G || !G.cfg || !G.cfg.random) return;
+  metaEmit('achievement_unlock', { id: 'uncharted_ground' });
+  var hs = G.sides[0].human && !S.autopilot;
+  if (hs && w === 0 && G.diff === 'hard' && G.cfg.mode !== 'hotseat') metaEmit('achievement_unlock', { id: 'against_the_odds' });
+}
+function rsOpSummary(fid, L) {
+  var F = FACTIONS[fid], A = ARM();
+  return F.operatives.map(function (o) {
+    var r = o.ranged ? o.ranged.name : 'no gun', m = o.melee ? o.melee.name : '', gear = [];
+    if (L && A && L.ops[o.id]) { var s = L.ops[o.id], wr = s.ranged ? A.weaponById(o.id, s.ranged) : null, wm = s.melee ? A.weaponById(o.id, s.melee) : null; if (wr) r = wr.name || r; if (s.ranged === null) r = 'no gun'; if (wm) m = wm.name || m; (s.gear || []).forEach(function (g) { var e = A.equipById(g); if (e) gear.push(e.name); }); }
+    return { name: o.name, role: o.role, icon: o.icon, line: r + (m ? ' · ' + m : '') + (gear.length ? ' · ' + gear.join(', ') : '') };
+  });
+}
+function rsPreview(def, mission, x0, y0, ts, fA, fB) {
+  var g = buildGrid(def, mission), pal = THEME_PAL[def.theme] || THEME_PAL.city, M = MISSIONS[mission];
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 18; rr(x0 - 8, y0 - 8, GW * ts + 16, GH * ts + 16, 10, '#4b3c2e'); ctx.restore();
+  for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
+    var px = x0 + x * ts, py = y0 + y * ts, n = hash2(x, y);
+    ctx.fillStyle = shade(pal.floor[(x + y) % 2], (n - 0.5) * 0.12); ctx.fillRect(px, py, ts, ts);
+    if (x < 2) { ctx.fillStyle = hexA(FACTIONS[fA].color, 0.22); ctx.fillRect(px, py, ts, ts); }
+    if (x > GW - 3) { ctx.fillStyle = hexA(FACTIONS[fB].color, 0.22); ctx.fillRect(px, py, ts, ts); }
+    var t = g[y][x];
+    if (t === 'h') { ctx.fillStyle = pal.high; ctx.fillRect(px + 1, py + 1, ts - 2, ts - 2); ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(px + 1, py + 1, ts - 2, 3); }
+    if (t === 'r') { for (var k = 0; k < 3; k++) circ(px + 6 + ((k * 9 + x * 5) % (ts - 12)), py + 6 + ((k * 7 + y * 3) % (ts - 12)), 3, pal.rubble); }
+    if (t === 'c') { rr(px + 3, py + 3, ts - 6, ts - 6, 3, pal.crate, 'rgba(0,0,0,0.5)', 1); ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(px + 4, py + 4, ts - 8, 3); }
+    if (t === '#') { rr(px + 1, py + 1, ts - 2, ts - 2, 3, pal.wall, 'rgba(0,0,0,0.6)', 1); ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(px + 2, py + 2, ts - 4, 4); }
+    if (t === 'T') { rr(px + 4, py + 4, ts - 8, ts - 8, 4, '#37474f'); rr(px + 7, py + 6, ts - 14, 8, 2, '#7fe3d0'); }
+  }
+  ctx.strokeStyle = 'rgba(0,0,0,0.18)'; ctx.lineWidth = 1; for (var gx = 0; gx <= GW; gx++) { ctx.beginPath(); ctx.moveTo(x0 + gx * ts, y0); ctx.lineTo(x0 + gx * ts, y0 + GH * ts); ctx.stroke(); }
+  for (var gy = 0; gy <= GH; gy++) { ctx.beginPath(); ctx.moveTo(x0, y0 + gy * ts); ctx.lineTo(x0 + GW * ts, y0 + gy * ts); ctx.stroke(); }
+  var pts = mission === 'capture' && def.points ? def.points : (M.points || []);
+  pts.forEach(function (p, i) { var cx = x0 + p[0] * ts, cy = y0 + p[1] * ts; ctx.strokeStyle = '#e8c36a'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.arc(cx, cy, ts * 1.2, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]); circ(cx, cy, ts * 0.32, '#e8c36a'); text(String(i + 1), cx, cy + 1, 11, '#2a2218', 'center', true); });
+  if (M.artifact) { var ax = x0 + M.artifact[0] * ts, ay = y0 + M.artifact[1] * ts; circ(ax, ay, ts * 0.38, '#7fe3d0', '#e8fff9', 2); }
+}
+function drawRandomScreen() {
+  menuBg(); if (!RS) rsOpen();
+  var sw = RS.swapped, fA = RS.factions[sw ? 1 : 0], fB = RS.factions[sw ? 0 : 1], M = MISSIONS[RS.mission];
+  ttext('RANDOM SKIRMISH', W / 2, 56, 34, PAL.bone, 'center', 5);
+  text('Kill zone: ' + RS.map.name + '  ·  ' + (RS_THEME_NAME[RS.theme] || RS.theme) + '  ·  seed code ' + RS.code, W / 2, 92, 15, PAL.brass, 'center', true);
+  var ts = 30, x0 = 60, y0 = 128;
+  rsPreview(RS.map, RS.mission, x0, y0, ts, fA, fB);
+  text(FACTIONS[fA].name + ' deploy', x0 + 30, y0 + GH * ts + 22, 12, FACTIONS[fA].color, 'left', true);
+  text(FACTIONS[fB].name + ' deploy', x0 + GW * ts - 30, y0 + GH * ts + 22, 12, FACTIONS[fB].color, 'right', true);
+  text('Symmetric by rotation: both teams get the same ground.', x0 + GW * ts / 2, y0 + GH * ts + 44, 12, PAL.dim, 'center');
+  var px = 580, pw = 640; panel(px, 120, pw, 470);
+  text('MISSION: ' + M.name.toUpperCase(), px + 18, 146, 17, PAL.bone, 'left', true);
+  textWrap(M.brief || M.briefing || ((M.goal || '') + ' ' + (M.how || '')), px + 18, 166, pw - 36, 12, PAL.dim, 15);
+  text('Requisition budget: ' + RS.budget + ' points per team' + (ARM() ? '' : ' (armory pack not loaded: standard issue)'), px + 18, 222, 12, PAL.brass, 'left', true);
+  [[fA, RS.loadouts[sw ? 1 : 0], 'YOUR TEAM'], [fB, RS.loadouts[sw ? 0 : 1], 'OPPOSING TEAM']].forEach(function (T, s) {
+    var yy = 244 + s * 172, F = FACTIONS[T[0]];
+    text(T[2] + ': ' + F.name.toUpperCase() + (T[1] ? '' : '  (standard issue)'), px + 18, yy, 14, F.color, 'left', true);
+    rsOpSummary(T[0], T[1]).forEach(function (o, i) { var ly = yy + 20 + i * 24; circ(px + 30, ly + 4, 9, shade(F.color, -0.3)); roleIcon(o.icon, px + 30, ly + 4, 10, F.color2); text(o.name, px + 46, ly, 12, PAL.bone, 'left', true); text(o.line, px + 210, ly, 11, PAL.dim, 'left', false, pw - 230); });
+  });
+  var by = 612, bw = 172, g = 12, bx = W / 2 - (bw * 6 + g * 5) / 2;
+  button('rs:reroll', bx, by, bw, 46, 'REROLL', { sub: 'new seed (R)', col: '#3a3123', size: 15 });
+  button('rs:code', bx + (bw + g), by, bw, 46, 'ENTER CODE', { sub: 'load a shared seed', col: '#2f3438', size: 15 });
+  button('rs:swap', bx + 2 * (bw + g), by, bw, 46, 'SWAP SIDES', { sub: 'play the other team', col: '#2f3438', size: 15 });
+  button('rs:mode', bx + 3 * (bw + g), by, bw, 46, RS_MODES[S.rsMode][1], { sub: 'mode', col: '#2f3438', size: 13 });
+  button('rs:diff', bx + 4 * (bw + g), by, bw, 46, RS_DIFFS[S.rsDiff].toUpperCase(), { sub: 'computer difficulty', col: '#2f3438', size: 15 });
+  button('rs:start', bx + 5 * (bw + g), by, bw, 46, 'DEPLOY', { sub: 'start (Enter)', col: '#4a5a2a', size: 16 });
+  button('rs:back', W / 2 - 90, 676, 180, 40, 'BACK', { col: '#2a2e31', size: 14 });
+  text('Share the seed code and anyone gets the same kill zone, mission and kill teams.', W / 2, 740, 12, PAL.dim, 'center');
+}
+function drawRsCode() {
+  menuBg(); panel(W / 2 - 330, 90, 660, 560);
+  ttext('ENTER SEED CODE', W / 2, 130, 26, PAL.bone, 'center', 3);
+  rr(W / 2 - 280, 160, 560, 50, 6, 'rgba(0,0,0,0.5)', PAL.brass, 1.5);
+  text('RS-' + (S.rsText || '') + (Math.floor(clock / 500) % 2 ? '_' : ''), W / 2, 186, 22, PAL.bone, 'center', true);
+  if (S.rsErr) text(S.rsErr, W / 2, 228, 13, PAL.red, 'center', true);
+  for (var k = 0; k < B32.length; k++) { var cx = W / 2 - 300 + (k % 8) * 76, cy = 250 + Math.floor(k / 8) * 60; button('rk:' + B32[k], cx, cy, 68, 50, B32[k], { col: '#2f3438', size: 18 }); }
+  button('rk:DEL', W / 2 - 300, 500, 180, 44, 'Delete', { col: '#2a2e31' });
+  button('rk:OK', W / 2 - 90, 500, 180, 44, 'Load', { col: '#4a3a20' });
+  button('rk:BACK', W / 2 + 120, 500, 180, 44, 'Back', { col: '#2a2e31' });
+  text('7 characters, like RS-ABC234-K. Type them or pick letters with the mouse or controller.', W / 2, 580, 12, PAL.dim, 'center');
+}
+function rsButton(id) {
+  if (id === 'm:random') { rsOpen(); return true; }
+  if (id.indexOf('rs:') === 0) {
+    var k = id.slice(3);
+    if (k === 'reroll') rsOpen();
+    else if (k === 'code') { S.screen = 'rscode'; S.rsText = ''; S.rsErr = ''; S.focusId = null; }
+    else if (k === 'swap') RS.swapped = !RS.swapped;
+    else if (k === 'mode') S.rsMode = (S.rsMode + 1) % RS_MODES.length;
+    else if (k === 'diff') S.rsDiff = (S.rsDiff + 1) % RS_DIFFS.length;
+    else if (k === 'start') rsStart();
+    else if (k === 'back') { S.screen = 'title'; S.focusId = null; }
+    return true;
+  }
+  if (id.indexOf('rk:') === 0) {
+    var c = id.slice(3);
+    if (c === 'DEL') S.rsText = (S.rsText || '').slice(0, -1);
+    else if (c === 'BACK') { S.screen = 'random'; S.focusId = null; }
+    else if (c === 'OK') { var sd = rsDecode(S.rsText); if (sd === null) S.rsErr = 'That code does not check out. Look for a typo.'; else rsOpen(sd, true); }
+    else if ((S.rsText || '').length < 7) S.rsText = (S.rsText || '') + c;
+    return true;
+  }
+  return false;
+}
+function rsKey(k) {
+  if (S.screen === 'rscode') {
+    if (k === 'Backspace') rsButton('rk:DEL'); else if (k === 'Enter') rsButton('rk:OK'); else if (k === 'Escape') rsButton('rk:BACK');
+    else if (k.length === 1 && B32.indexOf(k.toUpperCase()) >= 0) rsButton('rk:' + k.toUpperCase());
+    else if (k === '-') { /* ignore */ } else return false;
+    return true;
+  }
+  if (S.screen === 'random') {
+    if (k === 'r' || k === 'R') { rsButton('rs:reroll'); return true; }
+    if (k === 'Enter' && !S.focusId) { rsButton('rs:start'); return true; }
+    if (k === 'Escape') { rsButton('rs:back'); return true; }
+  }
+  return false;
+}
+
+/* ---------- vivid board art: painted floor per theme (cached), richer high ground and rubble, team glow under minis ---------- */
+var THEME_PAL = {
+  city:    { floor: ['#5f6468', '#676c70'], high: '#7d8a74', rubble: '#8e8172', crate: '#8a6a40', wall: '#6d747c', light: '255,214,160', decal: 'crack', tint: 'rgba(90,120,160,0.06)' },
+  ship:    { floor: ['#4f5b67', '#57636f'], high: '#6f8393', rubble: '#7e8a94', crate: '#7c6a4a', wall: '#5e6b78', light: '160,220,255', decal: 'plate', tint: 'rgba(60,140,200,0.08)' },
+  jungle:  { floor: ['#3e5c38', '#46663f'], high: '#6c8a4e', rubble: '#6f6a52', crate: '#7a5a34', wall: '#5d6a58', light: '220,255,170', decal: 'leaf', tint: 'rgba(80,170,60,0.08)' },
+  factory: { floor: ['#4c4946', '#55524e'], high: '#8a7a5a', rubble: '#857563', crate: '#8f6a3a', wall: '#666260', light: '255,190,120', decal: 'hazard', tint: 'rgba(220,140,40,0.06)' },
+  canyon:  { floor: ['#86644a', '#8f6c50'], high: '#a8805c', rubble: '#9a7a5e', crate: '#7a5530', wall: '#8a6a52', light: '255,200,140', decal: 'stone', tint: 'rgba(230,110,50,0.08)' },
+  ice:     { floor: ['#8295a2', '#8c9fac'], high: '#a9c0cc', rubble: '#b4c4cf', crate: '#6f6a64', wall: '#7f8f9c', light: '200,235,255', decal: 'frost', tint: 'rgba(140,200,255,0.10)' },
+  junk:    { floor: ['#5a5046', '#62584d'], high: '#7f7258', rubble: '#8d7660', crate: '#93683a', wall: '#6a625a', light: '255,190,130', decal: 'oil', tint: 'rgba(200,110,50,0.07)' },
+  temple:  { floor: ['#8a7a5c', '#938364'], high: '#b09a6c', rubble: '#a08c6c', crate: '#7a5c34', wall: '#8f8166', light: '255,225,160', decal: 'inlay', tint: 'rgba(240,190,80,0.08)' }
+};
+function hash2(x, y, s) { var h = Math.sin(x * 127.1 + y * 311.7 + (s || 0) * 74.7) * 43758.5453; return h - Math.floor(h); }
+function themeKey() { var t = G && G.mapDef && G.mapDef.theme; return THEME_PAL[t] ? t : (FLOORS[t] ? 'city' : 'city'); }
+function floorImage() {
+  if (typeof document === 'undefined' || !G || !G.mapDef) return null;
+  var key = (G.mapDef.id || '') + ':' + themeKey();
+  if (G._floor && G._floor.key === key) return G._floor.c;
+  var c = document.createElement('canvas'); c.width = GW * TS; c.height = GH * TS; var x2 = c.getContext('2d'), P = THEME_PAL[themeKey()];
+  for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
+    var px = x * TS, py = y * TS, n = hash2(x, y), base = shade(P.floor[(x + y) % 2], (n - 0.5) * 0.14);
+    x2.fillStyle = base; x2.fillRect(px, py, TS, TS);
+    for (var s = 0; s < 14; s++) { var a = hash2(x, y, s + 1), b = hash2(y, x, s + 3); x2.fillStyle = a > 0.5 ? 'rgba(255,255,255,0.045)' : 'rgba(0,0,0,0.06)'; x2.fillRect(px + a * TS, py + b * TS, 2 + a * 3, 2 + b * 2); }
+    x2.fillStyle = 'rgba(255,255,255,0.07)'; x2.fillRect(px, py, TS, 1.5); x2.fillRect(px, py, 1.5, TS);
+    x2.fillStyle = 'rgba(0,0,0,0.16)'; x2.fillRect(px, py + TS - 1.5, TS, 1.5); x2.fillRect(px + TS - 1.5, py, 1.5, TS);
+    var d = hash2(x, y, 9); if (d > 0.8) {
+      x2.save(); x2.translate(px + TS / 2, py + TS / 2);
+      if (P.decal === 'crack') { x2.strokeStyle = 'rgba(20,18,16,0.45)'; x2.lineWidth = 1.2; x2.beginPath(); x2.moveTo(-14, -8); x2.lineTo(-3, 0); x2.lineTo(2, -5); x2.lineTo(13, 9); x2.stroke(); }
+      else if (P.decal === 'plate') { x2.strokeStyle = 'rgba(0,0,0,0.35)'; x2.strokeRect(-15, -15, 30, 30); x2.fillStyle = 'rgba(200,220,235,0.25)'; [[-12, -12], [12, -12], [-12, 12], [12, 12]].forEach(function (q) { x2.beginPath(); x2.arc(q[0], q[1], 1.6, 0, 7); x2.fill(); }); }
+      else if (P.decal === 'leaf') { for (var l = 0; l < 4; l++) { x2.fillStyle = l % 2 ? 'rgba(110,160,70,0.5)' : 'rgba(60,100,40,0.55)'; x2.beginPath(); x2.ellipse((hash2(x, l) - 0.5) * 26, (hash2(l, y) - 0.5) * 26, 6, 2.5, l, 0, 7); x2.fill(); } }
+      else if (P.decal === 'hazard') { x2.rotate(-0.6); for (var hz = -3; hz < 3; hz++) { x2.fillStyle = hz % 2 ? 'rgba(220,170,40,0.45)' : 'rgba(20,20,20,0.45)'; x2.fillRect(hz * 6, -4, 6, 8); } }
+      else if (P.decal === 'stone') { for (var st = 0; st < 3; st++) { x2.fillStyle = 'rgba(60,40,28,0.45)'; x2.beginPath(); x2.ellipse((hash2(st, x) - 0.5) * 24, (hash2(y, st) - 0.5) * 24, 4, 3, 0, 0, 7); x2.fill(); } }
+      else if (P.decal === 'frost') { x2.strokeStyle = 'rgba(240,250,255,0.55)'; x2.lineWidth = 1; for (var f = 0; f < 3; f++) { x2.rotate(1.05); x2.beginPath(); x2.moveTo(-10, 0); x2.lineTo(10, 0); x2.stroke(); } }
+      else if (P.decal === 'oil') { x2.fillStyle = 'rgba(15,12,10,0.4)'; x2.beginPath(); x2.ellipse(0, 0, 14, 8, 0.4, 0, 7); x2.fill(); x2.fillStyle = 'rgba(120,90,200,0.12)'; x2.beginPath(); x2.ellipse(-3, -2, 7, 3, 0.4, 0, 7); x2.fill(); }
+      else if (P.decal === 'inlay') { x2.strokeStyle = 'rgba(232,195,106,0.5)'; x2.lineWidth = 1.5; x2.strokeRect(-11, -11, 22, 22); x2.beginPath(); x2.moveTo(0, -11); x2.lineTo(0, 11); x2.moveTo(-11, 0); x2.lineTo(11, 0); x2.stroke(); }
+      x2.restore();
+    }
+  }
+  // warm key light from the centre and a soft vignette, plus a theme tint
+  var lg = x2.createRadialGradient(c.width / 2, c.height / 2, 40, c.width / 2, c.height / 2, c.width * 0.62);
+  lg.addColorStop(0, 'rgba(' + P.light + ',0.10)'); lg.addColorStop(0.6, 'rgba(0,0,0,0)'); lg.addColorStop(1, 'rgba(0,0,0,0.30)');
+  x2.fillStyle = lg; x2.fillRect(0, 0, c.width, c.height); x2.fillStyle = P.tint; x2.fillRect(0, 0, c.width, c.height);
+  G._floor = { key: key, c: c }; return c;
+}
+function drawHighTile(px, py, x, y) {
+  var P = THEME_PAL[themeKey()], up = tileAt(x, y - 1) === 'h', dn = tileAt(x, y + 1) === 'h';
+  ctx.fillStyle = 'rgba(0,0,0,0.38)'; ctx.fillRect(px + 3, py + 5, TS, TS);
+  ctx.fillStyle = shade(P.high, -0.35); ctx.fillRect(px, py + TS - 8, TS, 8);                  // front face
+  var gr = ctx.createLinearGradient(px, py - 4, px, py + TS - 8); gr.addColorStop(0, shade(P.high, 0.18)); gr.addColorStop(1, shade(P.high, -0.06));
+  ctx.fillStyle = gr; ctx.fillRect(px, py - 4, TS, TS - 4);
+  if (!up) { ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.fillRect(px, py - 4, TS, 2); }
+  ctx.strokeStyle = 'rgba(0,0,0,0.22)'; ctx.lineWidth = 1; ctx.strokeRect(px + 4.5, py + 0.5, TS - 9, TS - 13);
+  for (var i = 0; i < 3; i++) { ctx.fillStyle = 'rgba(0,0,0,0.25)'; ctx.fillRect(px + 8 + i * 12, py + 4 + (hash2(x, y, i) * 20), 6, 1.5); }
+  if (!dn) { ctx.fillStyle = 'rgba(232,195,106,0.55)'; for (var k = 0; k < 4; k++) ctx.fillRect(px + 4 + k * 10, py + TS - 6, 5, 2); }
+}
+function drawRubbleTile(px, py, x, y) {
+  var P = THEME_PAL[themeKey()];
+  for (var k = 0; k < 7; k++) {
+    var rx = px + 7 + hash2(x, y, k) * (TS - 14), ry = py + 7 + hash2(y, x, k + 5) * (TS - 14), r = 2.5 + hash2(x + k, y) * 3.5;
+    ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.beginPath(); ctx.ellipse(rx + 1.5, ry + 2, r, r * 0.7, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = shade(P.rubble, (hash2(k, x + y) - 0.5) * 0.35); ctx.beginPath(); ctx.moveTo(rx - r, ry); ctx.lineTo(rx - r * 0.3, ry - r); ctx.lineTo(rx + r, ry - r * 0.4); ctx.lineTo(rx + r * 0.6, ry + r * 0.7); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.fillRect(rx - r * 0.3, ry - r * 0.9, r, 1.2);
+  }
+}
+function drawTeamGlow(u, x, y) {
+  if (u.down) return; var F = faction(u.side), act = u === G.active;
+  var gr = ctx.createRadialGradient(x, y + 9, 2, x, y + 9, act ? 26 : 20);
+  gr.addColorStop(0, hexA(F.color, act ? 0.55 : 0.32)); gr.addColorStop(1, hexA(F.color, 0));
+  ctx.save(); ctx.fillStyle = gr; ctx.beginPath(); ctx.ellipse(x, y + 9, act ? 26 : 20, act ? 13 : 10, 0, 0, 7); ctx.fill(); ctx.restore();
+}
 
 /* ---------- player input ---------- */
 function humanCanAct() { return G && !G.over && !S.pause && G.phase === 'act' && G.active && G.sides[G.active.side].human && !S.autopilot; }
@@ -10826,6 +11114,7 @@ function onButton(b) {
   if (b.unit) { var u = b.unit; if (S.screen !== 'game' || S.pause) return; if (G.phase === 'pick' && selectableByPlayer(u)) activateHuman(u); else if (G.phase === 'act' && selectableByPlayer(u) && u !== G.active) activateHuman(u); else G.inspect = u; return; }
   if (!b.enabled) { if (b.why) whyMsg(b.why); return; }
   SFX.click();
+  if (rsButton(id)) return;
   if (diceButton(id)) return;
   if (rulesButton(id)) return;
   if (campaignButton(id)) return;
@@ -10906,6 +11195,7 @@ function onKey(e) {
   if (destroyed) return;
   var k = e.key, code = e.code;
   S.lastInput = 'key'; audio(); setInputPlayer(1);
+  if ((S.screen === 'random' || S.screen === 'rscode') && rsKey(k)) { if (e.preventDefault) e.preventDefault(); return; }
   if (S.screen === 'game' && G && G.diceAsk && !S.pause) { if (/^[1-6]$/.test(k)) diceKey(+k); else if (k === 'Backspace' || k === 'Delete') diceUndo(); else if (k === 'Enter' && !(S.focusId && S.focusId !== 'dk:ok' && S.lastInput === 'pad')) diceAskDone(false); else if (k === 'a' || k === 'A') diceAskDone(true); else if (k.indexOf('Arrow') === 0) moveFocus(k === 'ArrowLeft' ? -1 : k === 'ArrowRight' ? 1 : 0, k === 'ArrowUp' ? -1 : k === 'ArrowDown' ? 1 : 0); else if (k === 'Escape') S.pause = true; if (e.preventDefault) e.preventDefault(); return; }
   if ((k === 'y' || k === 'Y') && S.screen === 'game' && G && G.preview) { G.whyOpen = !G.whyOpen; return; }
   var handled = true;
@@ -10941,7 +11231,8 @@ function onKey(e) {
 }
 function menuBack() {
   if (S.pause) { S.pause = false; return; }
-  if (S.screen === 'setup' || S.screen === 'campaign' || S.screen === 'codex') S.screen = 'title';
+  if (S.screen === 'setup' || S.screen === 'campaign' || S.screen === 'codex' || S.screen === 'random') S.screen = 'title';
+  else if (S.screen === 'rscode') S.screen = 'random';
   else if (S.screen === 'rulesed') { S.screen = S.prevScreen || 'title'; if (S.screen === 'game') S.pause = true; }
   else if (S.screen === 'code') S.screen = 'campaign';
   else if (S.screen === 'perks') return;
@@ -11023,6 +11314,8 @@ function frame(ts) {
   else if (S.screen === 'rulesed') drawRulesEditor();
   else if (S.screen === 'perks') drawPerks();
   else if (S.screen === 'code') drawCodeEntry();
+  else if (S.screen === 'random') drawRandomScreen();
+  else if (S.screen === 'rscode') drawRsCode();
   else if (S.screen === 'help') drawHelp();
   else if (S.screen === 'controls') drawControls();
   else if (S.screen === 'game' && G) drawGame();
