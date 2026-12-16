@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "file": "ProjectSkirmish.html",
-  "sha256": "a3f8a099f3f2e2da281617cabe629d77c6105c2eb797a8bd8d9b61513fd8f04a",
-  "notes": "v0.8.0: Random Skirmish (seeded symmetric kill zones, random mission, random kill teams in a points budget, RS seed codes), 3 new medals, painted theme floors, raised high ground, team glow"
+  "sha256": "7fff26958ac28d4b1ad2da87e151278d5e224bfd88440e2fb26fd2a7bb10c49e",
+  "notes": "v0.8.1: FX pack (shots, melee, knockouts, watch, heals, abilities, grenade explosions and smoke, weather per kill zone), Effects quality setting, brighter small-arms effects"
 }
