@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "file": "ProjectSkirmish.html",
-  "sha256": "90cf8dcbe9ae1fbaba1d3dca3f2ed8a53a3709e2be46acb3e26606d2da104989",
-  "notes": "v0.8.2: Cog Swarm gets its own Armory weapon list (35 weapons, standard kit matches the faction) and 3 presets (Breach Protocol, Firing Line, Swarm Advance); Cog Swarm tab in the Armory, C loadout codes; Random Skirmish equips Cog teams"
+  "sha256": "72f7b2a857e0170df8aa343c6a8bd5326c2860ee4ddd7a9fd204508a82df7205",
+  "notes": "v0.8.3: Collapsible roster panes (slim chips by default, full, or hidden; R key, right-stick click, or the Rosters button), bigger board, slim bottom action bar, floating stat card for any operative (Esc or click away closes it). Mid-match save and resume with Continue battle on the title screen and Save battle in the pause menu. Campaign codes now record their campaign and switch to it on load; old codes still work"
 }

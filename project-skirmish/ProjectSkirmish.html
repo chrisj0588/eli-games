@@ -7885,6 +7885,7 @@ root.SkirmishAI = {
     var g = geom(o), TS = g.TS, BW = W() * TS, BH = Hh() * TS, grid = visibleGrid(G, side), time = o.time || 0;
     var doc = ctx.canvas && ctx.canvas.ownerDocument;
     if (!fogLayer && doc && doc.createElement) { fogLayer = doc.createElement('canvas'); fogLayer.width = BW; fogLayer.height = BH; fogLctx = fogLayer.getContext('2d'); }
+    if (fogLayer && (fogLayer.width !== BW || fogLayer.height !== BH)) { fogLayer.width = BW; fogLayer.height = BH; }
     var L = fogLctx, y, x;
     ctx.save();
     if (L) {
@@ -8876,7 +8877,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.8.2';
+var VERSION = '0.8.3';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
@@ -9463,6 +9464,7 @@ function endGame(why) {
   rsMatchEnd(w);
   metaEmit('match_end', { winner: w, vp: [v0, v1], alive: [alive(0).length, alive(1).length], reason: why === 'elim' ? 'elim' : why, unitsLost: w >= 0 ? G.units.filter(function (q) { return q.side === w && q.down; }).length : 0, realDice: !!settings.realDice, coopKillers: G.cfg.mode === 'coop' ? [1, 2].filter(function (o) { return G.units.some(function (q) { return q.side === 0 && q.owner === o && q.stats.kos > 0; }); }) : [] });
   addLog(w < 0 ? 'It\'s a draw! ' + reason : faction(w).name + ' wins: ' + reason, '#ffd76a');
+  clearBattle();
   SFX.win(); stopMusic(); S.screen = 'game';
 }
 
@@ -10584,9 +10586,8 @@ function drawPadHints() {
   rr(BX, BY + GH * TS - 18, GW * TS, 16, 4, 'rgba(0,0,0,0.7)'); text(s, BX + GW * TS / 2, BY + GH * TS - 10, 10, PAL.brass, 'center', true, GW * TS - 10);
 }
 function drawGame() {
-  drawTable(); drawBoard(); if (FX()) { try { FX().drawOverlay(ctx, W, H); } catch (e) {} } drawTopBar(); drawRoster(0); drawRoster(1); drawInfoPanel(); drawActionBar(); drawLog();
+  drawTable(); drawBoard(); if (FX()) { try { FX().drawOverlay(ctx, W, H); } catch (e) {} } drawTopBar(); if (rosterMode() === 'full') { drawRoster(0); drawRoster(1); drawInfoPanel(); drawActionBar(); drawLog(); drawSmallCorner(); } else { drawRosterChips(0); drawRosterChips(1); drawBottomSlim(); } drawRosterToggle(); drawStatCard();
   drawGearOverlay(); drawCoopCursors(); drawPlan(); drawHoverInfo(); drawTray(); drawPreview(); drawWhyExplain(); drawTutorial(); drawBanner(); drawWhy(); drawPadHints(); drawDiceAsk();
-  drawSmallCorner();
   if (G.over && clock - G.overT > 1200) drawVictory();
   if (S.pause) drawPause();
 }
@@ -10690,6 +10691,7 @@ function drawTitle() {
   button('m:rules', bx + t3 + 8, yy4, t3, 32, 'RULES ED.', { col: '#2a2e31', size: 12 });
   var q4 = (bw - 24) / 4, yy5 = yy4 + 40;
   [['m:ach', 'MEDALS'], ['m:stats', 'STATS'], ['m:saves', 'SAVES'], ['m:settings', 'SETTINGS']].forEach(function (b, i) { button(b[0], bx + i * (q4 + 8), yy5, q4, 30, b[1], { col: '#2a2e31', size: 12 }); });
+  var BS = loadBattle(); if (BS) button('m:continue', W / 2 + 200, 258, 230, 44, 'CONTINUE BATTLE', { sub: String(BS.label || 'Resume your saved battle').slice(0, 40), col: '#2f4a2a' });
   button('m:mute', W - 150, H - 64, 134, 28, settings.mute ? 'Sound: OFF' : 'Sound: ON', { col: '#2a2e31', size: 13 });
   text('v' + VERSION, W - 16, H - 16, 14, PAL.brass, 'right', true);
   text(S.padConnected ? 'Controller connected' : 'Mouse, touch, keyboard or Xbox controller', 16, H - 16, 12, PAL.dim, 'left');
@@ -10772,6 +10774,7 @@ function drawPause() {
   panel(W / 2 - 200, 60, 400, 730);
   ttext('PAUSED', W / 2, 100, 30, PAL.bone, 'center', 4);
   var labels = [['p:resume', 'Resume'], ['p:rules', 'Rules'], ['p:controls', 'Controls'], ['p:restart', 'Restart match'], ['p:menu', 'Main menu'], ['p:mute', settings.mute ? 'Sound: OFF' : 'Sound: ON'], ['p:music', settings.music ? 'Music: ON' : 'Music: OFF']];
+  labels.push(['p:savebattle', 'Save battle']);
   labels.push(['p:settings', 'Settings'], ['p:rulesed', 'Rules editor']);
   labels.push(['p:plan', 'Plan mode: ' + (settings.planMode !== false ? 'ON' : 'OFF')]);
   labels.push(['p:realdice', 'Real dice: ' + (settings.realDice ? 'ON' : 'OFF')], ['p:realai', 'AI dice: ' + (settings.realDiceAI ? 'I roll them' : 'auto-roll')]);
@@ -10848,6 +10851,7 @@ function campaignCode() {
   camp.ops.forEach(function (o) { bits += pad(Math.min(31, o.xp), 5); for (var i = 0; i < 3; i++) { var p = o.perks[i]; var n = p ? CAMPAIGN.perks.map(function (q) { return q.id; }).indexOf(p) + 1 : 0; bits += pad(n, 3); } bits += o.hurt ? '1' : '0'; });
   var sum = 0; for (var k = 0; k < bits.length; k++) sum = (sum * 3 + (bits[k] === '1' ? 1 : 0)) % 32; bits += pad(sum, 5);
   if (camp.losses !== undefined) { var L = Math.min(6, camp.losses | 0); bits += '1' + pad(L, 3) + pad((L * 5 + 3) % 8, 3); }
+  bits += (camp.losses !== undefined ? '' : '0') + '1' + pad(Math.min(3, CAMP_IDX), 2) + pad((CAMP_IDX * 3 + 1) % 4, 2);
   while (bits.length % 5) bits += '0';
   var s = ''; for (var j = 0; j < bits.length; j += 5) s += B32[parseInt(bits.substr(j, 5), 2)];
   return s.match(/.{1,4}/g).join('-');
@@ -10863,7 +10867,9 @@ function decodeCampaign(code) {
   for (var o = 0; o < 6; o++) { var op = { xp: rd(5), perks: [], hurt: false }; for (var q = 0; q < 3; q++) { var n = rd(3); if (n > 0 && n <= CAMPAIGN.perks.length) op.perks.push(CAMPAIGN.perks[n - 1].id); } op.hurt = !!rd(1); c.ops.push(op); }
   if (rd(5) !== sum) return null;
   if (bits.length - p >= 7 && bits[p] === '1') { p++; var Lc = rd(3), Lk = rd(3); if (Lk === (Lc * 5 + 3) % 8) c.losses = Lc; }
-  if (c.idx > CUR().missions.length) return null;
+  if (bits.length - p >= 6 && bits[p] === '0' && bits[p + 1] === '1') { p += 2; var Ci = rd(2), Ck = rd(2); if (Ck === (Ci * 3 + 1) % 4) c.campaign = Ci; }
+  else if (bits.length - p >= 5 && bits[p] === '1') { p++; var Ci2 = rd(2), Ck2 = rd(2); if (Ck2 === (Ci2 * 3 + 1) % 4) c.campaign = Ci2; }
+  if (c.idx > (CAMPAIGNS[c.campaign !== undefined ? c.campaign : CAMP_IDX] || CUR()).missions.length) return null;
   return c;
 }
 function applyPerks(def, perks) {
@@ -10997,7 +11003,7 @@ function campaignButton(id) {
     var k = id.slice(3);
     if (k === 'DEL') S.codeText = (S.codeText || '').slice(0, -1);
     else if (k === 'BACK') { S.screen = 'campaign'; S.focusId = null; }
-    else if (k === 'OK') { var c = decodeCampaign(S.codeText); if (c) { camp = c; saveCampaign(); S.screen = 'campaign'; S.focusId = null; } else S.codeErr = 'That code does not check out. Look for a typo.'; }
+    else if (k === 'OK') { var c = decodeCampaign(S.codeText); if (c) { if (c.campaign !== undefined && c.campaign < CAMPAIGNS.length && c.campaign !== CAMP_IDX) pickCampaign(c.campaign); camp = c; saveCampaign(); S.screen = 'campaign'; S.focusId = null; } else S.codeErr = 'That code does not check out. Look for a typo.'; }
     else if ((S.codeText || '').replace(/-/g, '').length < 24) S.codeText = (S.codeText || '') + k;
     return true;
   }
@@ -11940,7 +11946,7 @@ function hash2(x, y, s) { var h = Math.sin(x * 127.1 + y * 311.7 + (s || 0) * 74
 function themeKey() { var t = G && G.mapDef && G.mapDef.theme; return THEME_PAL[t] ? t : (FLOORS[t] ? 'city' : 'city'); }
 function floorImage() {
   if (typeof document === 'undefined' || !G || !G.mapDef) return null;
-  var key = (G.mapDef.id || '') + ':' + themeKey();
+  var key = (G.mapDef.id || '') + ':' + themeKey() + ':' + TS;
   if (G._floor && G._floor.key === key) return G._floor.c;
   var c = document.createElement('canvas'); c.width = GW * TS; c.height = GH * TS; var x2 = c.getContext('2d'), P = THEME_PAL[themeKey()];
   for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
@@ -11993,6 +11999,208 @@ function drawTeamGlow(u, x, y) {
   var gr = ctx.createRadialGradient(x, y + 9, 2, x, y + 9, act ? 26 : 20);
   gr.addColorStop(0, hexA(F.color, act ? 0.55 : 0.32)); gr.addColorStop(1, hexA(F.color, 0));
   ctx.save(); ctx.fillStyle = gr; ctx.beginPath(); ctx.ellipse(x, y + 9, act ? 26 : 20, act ? 13 : 10, 0, 0, 7); ctx.fill(); ctx.restore();
+}
+
+/* ---------- Collapsible roster panes, bigger board, floating stat card (v0.8.x) ---------- */
+var ROSTER_MODES = ['slim', 'full', 'hidden'];
+function rosterMode() { var m = settings.rosters; return ROSTER_MODES.indexOf(m) >= 0 ? m : 'slim'; }
+function applyBoardLayout() {
+  var m = rosterMode();
+  if (m === 'full') { TS = 44; BX = 262; BY = 86; return; }
+  var side = m === 'hidden' ? 8 : 56;
+  var top = 80, botTop = 690;
+  TS = Math.max(44, Math.floor(Math.min((W - 2 * side - 12) / GW, (botTop - 6 - top) / GH)));
+  BX = Math.round((W - GW * TS) / 2);
+  BY = top + Math.max(0, Math.floor((botTop - 6 - top - GH * TS) / 2));
+}
+function cycleRosters() {
+  var i = ROSTER_MODES.indexOf(rosterMode());
+  settings.rosters = ROSTER_MODES[(i + 1) % ROSTER_MODES.length];
+  saveSettings(); applyBoardLayout(); S.card = null; SFX.click();
+}
+applyBoardLayout();
+
+function drawRosterChips(side) {
+  var m = rosterMode(); if (m === 'full') { drawRoster(side); return; }
+  if (m === 'hidden') return;
+  var F = faction(side), list = G.units.filter(function (u) { return u.side === side; });
+  var x = side === 0 ? Math.max(4, BX - 50) : Math.min(W - 48, BX + GW * TS + 6), y0 = BY + 4;
+  list.forEach(function (u, i) {
+    var y = y0 + i * 78, act = u === G.active, sel = selectableByPlayer(u) && G.phase === 'pick';
+    rr(x, y, 44, 72, 7, u.down ? 'rgba(25,25,25,0.85)' : act ? 'rgba(70,62,40,0.95)' : PAL.panel, act ? PAL.brass : sel ? 'rgba(230,220,198,0.6)' : PAL.line, act ? 2.5 : 1);
+    BTNS.push({ id: 'unit:' + u.id, x: x, y: y, w: 44, h: 72, enabled: true, nav: false, unit: u });
+    circ(x + 22, y + 24, 16, u.down ? '#333' : shade(F.color, -0.45), u.down ? '#555' : F.color, 2);
+    roleIcon(u.d.icon, x + 22, y + 24, 13, u.down ? '#666' : F.color2);
+    if (u.down) { ctx.strokeStyle = PAL.red; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.moveTo(x + 12, y + 14); ctx.lineTo(x + 32, y + 34); ctx.moveTo(x + 32, y + 14); ctx.lineTo(x + 12, y + 34); ctx.stroke(); }
+    var f = u.down ? 0 : u.hp / u.maxHp;
+    rr(x + 6, y + 46, 32, 6, 2, 'rgba(0,0,0,0.6)');
+    if (f > 0) { ctx.fillStyle = f > 0.5 ? PAL.green : f > 0.25 ? PAL.brass : PAL.red; ctx.fillRect(x + 7, y + 47, 30 * f, 4); }
+    text(u.down ? 'OUT' : u.hp + '/' + u.maxHp, x + 22, y + 61, 10, u.down ? PAL.red : PAL.bone, 'center', true);
+    if (!u.down && !u.ready) { ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(x + 2, y + 2, 40, 68); }
+    if (act) for (var a = 0; a < u.ap; a++) circ(x + 10 + a * 8, y + 69, 2.5, PAL.brass);
+    if (S.card === u && !u.down) rr(x - 1, y - 1, 46, 74, 7, null, '#ffffff', 1.5);
+    var mk = []; if (u.st.watch) mk.push('#9cc3d9'); if (u.order === 'hide' && !u.down) mk.push('#6f8fa8');
+    mk.forEach(function (c, k) { circ(x + 38 - k * 7, y + 6, 3, c); });
+  });
+}
+function drawRosterToggle() {
+  var m = rosterMode(), lab = m === 'slim' ? 'Rosters: slim (R)' : m === 'full' ? 'Rosters: full (R)' : 'Rosters: off (R)';
+  if (m === 'full') button('btnRosters', BX + GW * TS + 148, 592, 150, 20, lab, { nav: false, size: 11, col: '#2a2e31' });
+  else button('btnRosters', W - 160, 692 - 24, 150, 20, lab, { nav: false, size: 11, col: 'rgba(30,33,36,0.92)' });
+}
+
+/* floating stat card */
+function cardUnitAt(x, y) { var t = unitAt(x, y); return t || null; }
+function openCard(u) { S.card = u || null; }
+function closeCard() { if (S.card) { S.card = null; return true; } return false; }
+function drawStatCard() {
+  var u = S.card; if (!u || G.units.indexOf(u) < 0) { S.card = null; return; }
+  if (G.preview || G.diceAsk || S.pause || G.over) return;
+  var D = u.d, F = faction(u.side), w = 318, lines = [];
+  var h = 214;
+  var cx = BX + (u.px + 1) * TS + 12, cy = BY + u.py * TS - 20;
+  if (cx + w > BX + GW * TS + 40) cx = BX + u.px * TS - w - 12;
+  cx = clamp(cx, 4, W - w - 4); cy = clamp(cy, BY, BY + GH * TS - h);
+  panel(cx, cy, w, h); S.cardRect = { x: cx, y: cy, w: w, h: h };
+  circ(cx + 26, cy + 26, 17, u.down ? '#333' : shade(F.color, -0.45), F.color, 2); roleIcon(D.icon, cx + 26, cy + 26, 14, D.icon ? F.color2 : F.color2);
+  text(u.name.toUpperCase(), cx + 52, cy + 18, 15, F.color, 'left', true, w - 110);
+  text(D.role + ' · ' + F.short + (G.sides[u.side].human ? '' : ' · enemy'), cx + 52, cy + 35, 11, PAL.dim, 'left');
+  button('card:close', cx + w - 30, cy + 8, 22, 22, 'X', { nav: false, size: 12, col: '#2a2e31' });
+  var stats = [['HP', u.hp + '/' + u.maxHp], ['MOVE', moveBudget(u, false)], ['AIM', D.aim + '+'], ['FIGHT', D.fight + '+'], ['ARMOR', D.armor + '+'], ['AP', u === G.active ? u.ap : '-']];
+  stats.forEach(function (s, i) { var sx = cx + 10 + i * 50; rr(sx, cy + 50, 46, 34, 5, 'rgba(0,0,0,0.35)'); text(s[0], sx + 23, cy + 60, 9, PAL.dim, 'center', true); text(String(s[1]), sx + 23, cy + 75, 14, PAL.bone, 'center', true); });
+  var yy = cy + 98;
+  if (u.down) { text('OUT OF ACTION', cx + 12, yy, 12, PAL.red, 'left', true); yy += 17; }
+  if (D.ranged) { text(D.ranged.name + ': ' + D.ranged.dice + ' dice, range ' + D.ranged.range + ', dmg ' + D.ranged.dmg[0] + '/' + D.ranged.dmg[1], cx + 12, yy, 12, PAL.bone, 'left', false, w - 24); yy += 16; }
+  text(D.melee.name + ': ' + D.melee.dice + ' dice, dmg ' + D.melee.dmg[0] + '/' + D.melee.dmg[1] + ' (melee)', cx + 12, yy, 12, PAL.bone, 'left', false, w - 24); yy += 16;
+  var tags = [u.order === 'hide' ? 'HIDE' : 'FIGHT'];
+  if (injured(u)) tags.push('INJURED'); if (u.st.watch) tags.push('WATCH'); if (u.slowedNow || u.st.slowed) tags.push('SLOWED'); if (u.st.inspired) tags.push('INSPIRED'); if (u.carrying) tags.push('CORE');
+  if (!u.down) tags.push(u.ready ? 'READY' : 'ACTIVATED');
+  text(tags.join(' · '), cx + 12, yy, 11, PAL.brass, 'left', true, w - 24); yy += 16;
+  var A = D.ability; if (A) { var used = A.uses ? ' [' + u.uses + ' left]' : ''; textWrap(A.name + used + ': ' + A.text, cx + 12, yy, w - 24, 11, '#d8c48a', 14); }
+  var GN = ARM() && D.armory ? (ARM().gearOf(u) || []).map(function (g) { var e = ARM().equipById(g); return e ? e.name : g; }) : [];
+  if (GN.length) text('Wargear: ' + GN.join(', '), cx + 12, cy + h - 12, 11, '#9fc7c0', 'left', false, w - 24);
+}
+
+/* slim bottom bar for slim/hidden roster modes */
+function drawBottomSlim() {
+  var y = 692, h = 102;
+  var u = G.active;
+  panel(8, y, W - 16, h);
+  var bw = 84, bh = 40;
+  ACT_ROW.forEach(function (id, i) {
+    var bx = 16 + i * (bw + 5);
+    var A = ACTIONS.filter(function (a) { return a.id === id; })[0];
+    var c = u && G.phase === 'act' ? canDo(u, id) : { ok: false, why: G.phase === 'pick' ? 'Pick an operative first.' : 'Wait for your activation.' };
+    var label = A.name, sub = A.ap ? A.ap + ' AP' : (id === 'focus' || id === 'tactic' ? '1 CP' : 'free');
+    if (id === 'ability' && u) { label = u.d.ability.name.length > 11 ? u.d.ability.name.split(' ')[0] : u.d.ability.name; sub = u.d.ability.passive ? 'passive' : (u.d.ability.ap + ' AP'); }
+    if (id === 'order' && u) { label = u.order === 'hide' ? 'HIDE' : 'FIGHT'; sub = 'switch'; }
+    if (id === 'tactic' && u) { label = faction(u.side).tactic.name.split(' ')[0]; }
+    if (id === 'dash' && u && u.st.freeDash && !u.used.dash) sub = 'FREE';
+    if (id === 'gear') { var GL2 = u ? armGear(u) : []; sub = GL2.length ? GL2.reduce(function (n, q) { return n + q.uses; }, 0) + ' left' : 'none'; }
+    var padSel = S.lastInput === 'pad' && ACT_ROW[S.padAct] === id;
+    button('act:' + id, bx, y + 8, bw, bh, label, { sub: sub, enabled: c.ok, tip: A.tip, why: c.ok ? '' : c.why, key: A.key, active: G.amode === id || padSel, col: id === 'end' ? '#5a3a2a' : '#2f3438', size: 12 });
+  });
+  var lx = 16 + 12 * (bw + 5) + 6, lw = W - 16 - lx;
+  var tip = currentTip();
+  text(tip, 18, y + 60, 11, PAL.brass, 'left', true, lx - 26);
+  var lines = [];
+  for (var i = G.log.length - 1; i >= 0 && lines.length < 4; i--) { var ls = wrap(G.log[i].text, lw - 16, 11); for (var j = ls.length - 1; j >= 0 && lines.length < 4; j--) lines.unshift({ t: ls[j], c: G.log[i].col }); }
+  lines.forEach(function (l, k) { text(l.t, lx, y + 16 + k * 15, 11, l.c, 'left', false, lw - 12); });
+  var sy = y + 80;
+  button('btnRules', 18, sy, 90, 18, 'Rules (F1)', { nav: false, size: 10, col: '#2a2e31' });
+  button('btnMenu', 112, sy, 90, 18, 'Menu (Esc)', { nav: false, size: 10, col: '#2a2e31' });
+  button('btnMute', 206, sy, 110, 18, settings.mute ? 'Sound: off (N)' : 'Sound: on (N)', { nav: false, size: 10, col: '#2a2e31' });
+  text('v' + VERSION, W - 18, sy + 9, 11, PAL.dim, 'right');
+}
+function drawSmallCornerFull() { drawSmallCorner(); }
+
+/* ---------- Mid-match save and resume (v0.8.x) ---------- */
+var BATTLE_KEY = 'skirmish.battle.v1';
+var battleMem = null, battleSavedSig = '', battleSaveNote = '';
+var BATTLE_SKIP = { floats: 1, puffs: 1, tray: 1, banner: 1, preview: 1, plan: 1, diceAsk: 1, hover: 1, hoverInfo: 1, shake: 1, whyMsg: 1, _floor: 1 };
+function battleStable() {
+  if (!G || G.over || S.screen !== 'game' || G.diceAsk || G.preview || G.planRunning || G.plan) return false;
+  if (G.cfg && G.cfg.playtest) return false;
+  if (!(G.sides[G.turn] && G.sides[G.turn].human) || S.autopilot) return false;
+  return G.phase === 'pick' || G.phase === 'act';
+}
+function battleEncode() {
+  var ids = new Map(); G.units.forEach(function (u) { ids.set(u, u.id); });
+  var seen = [];
+  var g = JSON.stringify(G, function (k, v) {
+    if (seen.length === 0 || this === G) { if (BATTLE_SKIP[k] && this === G) return undefined; }
+    if (v && typeof v === 'object' && ids.has(v) && this !== G.units) return { $u: ids.get(v) };
+    if (typeof v === 'function') return undefined;
+    return v;
+  });
+  return { v: 1, version: VERSION, at: Date.now(), rng: rngSeed, g: JSON.parse(g), terrain: trnSave(), phase: G.phase, tp: G.tp,
+    label: faction(0).name + ' vs ' + faction(1).name + ' - ' + MISSIONS[G.variant].name + ' - TP ' + G.tp };
+}
+function battleDecode(sv) {
+  var byId = {};
+  var g = sv.g;
+  g.units.forEach(function (u) { byId[u.id] = u; });
+  (function fix(o) {
+    if (!o || typeof o !== 'object') return;
+    Object.keys(o).forEach(function (k) {
+      var v = o[k];
+      if (v && typeof v === 'object' && v.$u !== undefined && Object.keys(v).length === 1) o[k] = byId[v.$u] || null;
+      else fix(v);
+    });
+  })(g);
+  return g;
+}
+function saveBattle(manual) {
+  if (!battleStable()) { if (manual) { battleSaveNote = 'Save when it is your turn and no dice or plan is open.'; banner('CANNOT SAVE YET', battleSaveNote, '#e0a080', 1400); } return false; }
+  try {
+    var sv = battleEncode();
+    battleMem = sv;
+    if (useStorage) { try { localStorage.setItem(BATTLE_KEY, JSON.stringify(sv)); } catch (e) {} }
+    battleSavedSig = battleSig();
+    if (manual) banner('BATTLE SAVED', 'Use Continue battle on the title screen.', '#9be27a', 1400);
+    return true;
+  } catch (e) { if (typeof console !== 'undefined') console.warn('save battle', e); return false; }
+}
+function battleSig() {
+  if (!G) return '';
+  return [G.tp, G.turn, G.phase, G.active ? G.active.id : '-', G.active ? G.active.ap : '-', G.units.map(function (u) { return u.hp + (u.ready ? 'r' : '') + (u.down ? 'd' : '') + u.x + ',' + u.y; }).join(';'), G.sides.map(function (s) { return s.vp + '/' + s.cp; }).join()].join('|');
+}
+function loadBattle() {
+  if (battleMem) return battleMem;
+  if (useStorage) { try { var s = JSON.parse(localStorage.getItem(BATTLE_KEY) || 'null'); if (s && s.v === 1 && s.g) { battleMem = s; return s; } } catch (e) {} }
+  return null;
+}
+function clearBattle() { battleMem = null; battleSavedSig = ''; if (useStorage) { try { localStorage.removeItem(BATTLE_KEY); } catch (e) {} } }
+function battleAutosave() {
+  if (!battleStable()) return;
+  var sig = battleSig();
+  if (sig !== battleSavedSig) saveBattle(false);
+}
+function resumeBattle() {
+  var sv = loadBattle(); if (!sv) return false;
+  try {
+    var cfg = JSON.parse(JSON.stringify(sv.g.cfg || {}));
+    if (sv.g.mapDef && !MAPS.some(function (m) { return m.id === sv.g.mapDef.id; })) MAPS.push(JSON.parse(JSON.stringify(sv.g.mapDef)));
+    startMatch(cfg);
+    matchToken++; sleepers = [];
+    var g = battleDecode(JSON.parse(JSON.stringify(sv)));
+    G = g;
+    rngSeed = sv.rng | 0;
+    G.floats = []; G.puffs = []; G.tray = null; G.banner = null; G.preview = null; G.plan = null; G.diceAsk = null; G.hover = null; G.shake = null;
+    G.units.forEach(function (u) { u.px = u.x; u.py = u.y; });
+    if (G.mapDef && MAPS.some(function (m) { return m.id === G.mapDef.id; })) G.mapDef = MAPS.filter(function (m) { return m.id === G.mapDef.id; })[0].rows ? G.mapDef : G.mapDef;
+    if (sv.terrain) { try { trnRestore(sv.terrain); } catch (e) {} }
+    if (TRN()) { try { TRN().updateFog(G); } catch (e) {} }
+    if (FX()) { try { FX().clear(); FX().setTheme(G.mapDef.theme, G.mapDef.id); } catch (e) {} }
+    S.screen = 'game'; S.pause = false; S.card = null; startMusic();
+    addLog('Battle resumed from your save.', '#9be27a');
+    battleSavedSig = battleSig();
+    var tok = matchToken;
+    if (G.phase === 'act' && G.active) { G.phase = 'act'; }
+    else if (G.phase === 'pick') { G.phase = 'pick'; G.active = null; }
+    else nextActivation(tok);
+    return true;
+  } catch (e) { if (typeof console !== 'undefined') console.warn('resume battle', e); return false; }
 }
 
 /* ---------- player input ---------- */
@@ -12057,6 +12265,7 @@ function confirmPreview() {
 function cancel() {
   if (S.pause) { S.pause = false; return; }
   if (!G || S.screen !== 'game') return;
+  if (closeCard()) return;
   if (G.over) return;
   if (G.preview) { G.preview = null; SFX.click(); return; }
   if (G.amode !== 'auto') { G.amode = 'auto'; SFX.click(); return; }
@@ -12068,6 +12277,7 @@ function boardClick(x, y) {
   if (!G || G.over || S.pause) return;
   G.cursor.x = x; G.cursor.y = y; G.hover = { x: x, y: y };
   var t = unitAt(x, y);
+  if (S.card && !t) S.card = null; else if (t && !G.preview) S.card = t;
   if (G.phase === 'act' && coopBlocked()) return;
   if (G.phase === 'pick') { if (t && selectableByPlayer(t)) activateHuman(t); else if (t) { G.inspect = t; } return; }
   if (!humanCanAct()) { if (t) G.inspect = t; return; }
@@ -12118,6 +12328,7 @@ function onButton(b) {
   if (id === 'whyclose') { G.whyOpen = false; return; }
   if (id === 'tut:next') { if (G.tut) { G.tut.step = Math.min(TUT.length - 1, G.tut.step + 1); } return; }
   if (id === 'tut:hide') { if (G.tut) G.tut.hidden = true; return; }
+  if (id === 'm:continue') { resumeBattle(); return; }
   if (id.indexOf('m:') === 0) {
     var m = id.slice(2);
     if (m === 'campaign') { S.screen = 'campaign'; S.focusId = null; return; }
@@ -12146,13 +12357,16 @@ function onButton(b) {
   if (id === 'btnRules') { S.prevScreen = 'game'; S.screen = 'help'; return; }
   if (id === 'btnMenu') { S.pause = true; return; }
   if (id === 'btnMute') { settings.mute = !settings.mute; saveSettings(); if (settings.mute) stopMusic(); else if (G && !G.over && S.screen === 'game') startMusic(); return; }
+  if (id === 'p:savebattle') { saveBattle(true); return; }
+  if (id === 'btnRosters') { cycleRosters(); return; }
+  if (id === 'card:close') { S.card = null; return; }
   if (id === 'p:resume') { S.pause = false; return; }
   if (id === 'p:realdice') { settings.realDice = !settings.realDice; saveSettings(); metaSet('realDice', settings.realDice); return; }
   if (id === 'p:realai') { settings.realDiceAI = !settings.realDiceAI; saveSettings(); metaSet('realDiceAI', settings.realDiceAI); return; }
   if (id === 'p:rules') { S.prevScreen = 'game'; S.screen = 'help'; S.pause = false; return; }
   if (id === 'p:controls') { S.prevScreen = 'game'; S.screen = 'controls'; S.pause = false; return; }
   if (id === 'p:restart') { S.pause = false; startMatch(G.cfg); return; }
-  if (id === 'p:menu' || id === 'v:menu') { S.pause = false; stopMusic(); matchToken++; G = null; S.screen = 'title'; S.focusId = null; return; }
+  if (id === 'p:menu' || id === 'v:menu') { if (G && !G.over) saveBattle(false); S.pause = false; stopMusic(); matchToken++; G = null; S.screen = 'title'; S.focusId = null; return; }
   if (id === 'p:music') { settings.music = !settings.music; saveSettings(); if (settings.music) startMusic(); else stopMusic(); return; }
   if (id === 'p:mute') { settings.mute = !settings.mute; saveSettings(); if (settings.mute) stopMusic(); else if (G && !G.over && S.screen === 'game') startMusic(); return; }
   if (id === 'v:editor' || id === 'p:editor') { var pid = G && G.cfg && G.cfg.playtest; S.pause = false; stopMusic(); matchToken++; G = null; S.screen = 'title'; S.focusId = null; openMapEditor(pid ? { mapId: pid } : undefined); return; }
@@ -12212,6 +12426,7 @@ function onKey(e) {
     else if (k === 'Backspace' && planActive() && !G.preview && G.amode === 'auto') planUndo();
     else if (k === 'Escape' || k === 'Backspace') cancel();
     else if (k === 'Tab') nextReady();
+    else if (k === 'r' || k === 'R') cycleRosters();
     else if (k === 'x' || k === 'X') chooseAction('end');
     else if (k === 'o' || k === 'O') chooseAction('order');
     else if (k === 'g' || k === 'G') chooseAction('gear');
@@ -12234,9 +12449,9 @@ function menuBack() {
 function toCanvas(e) { var r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height }; }
 function hitButton(p) { for (var i = BTNS.length - 1; i >= 0; i--) { var b = BTNS[i]; if (b.w > 0 && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) return b; } return null; }
 function boardTile(p) { var x = Math.floor((p.x - BX) / TS), y = Math.floor((p.y - BY) / TS); if (x < 0 || y < 0 || x >= GW || y >= GH) return null; return { x: x, y: y }; }
-function onMove(e) { var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; if (G && S.screen === 'game' && !S.pause) { var t = boardTile(p); G.hover = t; G.hoverInfo = null; if (t) { G.cursor.x = t.x; G.cursor.y = t.y; } } }
+function onMove(e) { applyBoardLayout(); var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; if (G && S.screen === 'game' && !S.pause) { var t = boardTile(p); G.hover = t; G.hoverInfo = null; if (t) { G.cursor.x = t.x; G.cursor.y = t.y; } } }
 function onDown(e) {
-  if (destroyed) return; try { canvas.focus(); } catch (er) {}
+  if (destroyed) return; applyBoardLayout(); try { canvas.focus(); } catch (er) {}
   var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; audio(); setInputPlayer(1);
   if (e.button === 2) { if (menuActive()) menuBack(); else cancel(); e.preventDefault(); return; }
   var b = hitButton(p); if (b) { onButton(b); e.preventDefault(); return; }
@@ -12267,6 +12482,7 @@ function pollPad(dt) {
   if (press(9) && G && planActive() && !S.pause && !G.diceAsk && S.screen === 'game') { planExecute(); padPrev = now; return; }
   if (press(9)) { if (G && G.diceAsk && !S.pause && S.screen === 'game') diceAskDone(false); else if (S.screen === 'game' && G && !G.over) S.pause = !S.pause; }
   if (press(2) && G && G.diceAsk && !S.pause && S.screen === 'game') diceUndo();
+  if (press(11) && S.screen === 'game' && G && !S.pause) cycleRosters();
   if (press(8)) { S.prevScreen = S.screen === 'game' ? 'game' : 'title'; if (S.screen !== 'controls') S.screen = 'controls'; else menuBack(); }
   if (!menuActive() && G) {
     if (press(2)) { if (S.padEndArm && clock - S.padEndArm < 2500) { S.padEndArm = 0; chooseAction('end'); } else if (humanCanAct()) { S.padEndArm = clock; G.whyMsg = { text: 'Press X again to end ' + G.active.name + '\'s activation.', t: clock }; } }
@@ -12291,6 +12507,8 @@ function fireDir(d) {
 var lastT = 0, raf = 0;
 function frame(ts) {
   if (destroyed) return;
+  applyBoardLayout();
+  battleAutosave();
   var dt = lastT ? Math.min(0.1, (ts - lastT) / 1000) : 0.016; lastT = ts;
   clock += dt * 1000 * speed;
   if (FX()) { try { FX().update(dt * (speed > 1 ? Math.min(speed, 4) : 1)); } catch (e) {} }
