@@ -1,7 +1,7 @@
 {
   "game": "project-skirmish",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "file": "ProjectSkirmish.html",
-  "sha256": "7a761e13454705561392af72f30fec8045f8c5a09b30db5aeaa4c4b22ae8d9a3",
-  "notes": "Plan mode, Real Dice, tutorial, Why? odds, 12 new missions, Operation Ember, Codex, co-op controller split"
+  "sha256": "6f2a49b1ebaac0dab7a03399e69d191488adb28d21aacef7b568628f2b1d60b1",
+  "notes": "v0.6.0: meta pack (medals, stats, 3 save slots, Settings), rules editor with presets, Cog Swarm third faction, volume/anim/shake/colorblind settings"
 }

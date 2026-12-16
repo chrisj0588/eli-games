@@ -3760,6 +3760,938 @@ root.SkirmishAI = {
   root.SkirmishContent2 = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
+/* Project Skirmish - META pack (achievements, career stats, save slots, settings)
+ * Self-contained. No dependency on core internals. Exposes window.SkirmishMeta (and module.exports in Node).
+ *
+ *   SkirmishMeta.register(core)   // core = the object returned by ProjectSkirmish(canvas, opts)
+ *       -> core.openAchievements(), core.openStats(), core.openSettings(), core.openSaves(), core.closeMeta(), core.meta
+ *   SkirmishMeta.emit(eventName, data)   // event bus, see META-README.md
+ *   SkirmishMeta.getSetting(key) / setSetting(key, value) / onSettingChange(fn)
+ *
+ * Storage keys:
+ *   skirmish.settings        settings (JSON)
+ *   skirmish.meta            achievements + career stats (JSON)
+ *   skirmish.slot.1..3       save slots (JSON)
+ *   skirmish.slot.active     last used slot number
+ */
+(function (root) {
+  'use strict';
+  var VERSION = '1.0.0';
+
+  // ------------------------------------------------------------------ storage
+  var mem = {};
+  function storage() {
+    try { if (typeof localStorage !== 'undefined' && localStorage) { localStorage.getItem('skirmish.__probe'); return localStorage; } } catch (e) {}
+    return { getItem: function (k) { return k in mem ? mem[k] : null; }, setItem: function (k, v) { mem[k] = String(v); }, removeItem: function (k) { delete mem[k]; } };
+  }
+  function sGet(k) { try { var v = storage().getItem(k); return v == null ? null : JSON.parse(v); } catch (e) { return null; } }
+  function sSet(k, v) { try { storage().setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
+  function sDel(k) { try { storage().removeItem(k); } catch (e) {} }
+  function rawGet(k) { try { return storage().getItem(k); } catch (e) { return null; } }
+  function clone(o) { return o == null ? o : JSON.parse(JSON.stringify(o)); }
+  function now() { return Date.now(); }
+
+  // ------------------------------------------------------------------ settings
+  var SETTINGS_KEY = 'skirmish.settings';
+  var SETTING_DEFS = [
+    { k: 'masterVolume', label: 'Master volume', type: 'range', min: 0, max: 100, step: 10, def: 80 },
+    { k: 'musicVolume', label: 'Music volume', type: 'range', min: 0, max: 100, step: 10, def: 60 },
+    { k: 'sfxVolume', label: 'Effects volume', type: 'range', min: 0, max: 100, step: 10, def: 80 },
+    { k: 'animSpeed', label: 'Animation speed', type: 'enum', vals: ['slow', 'normal', 'fast', 'instant'], labels: ['Slow', 'Normal', 'Fast', 'Instant'], def: 'normal' },
+    { k: 'colorblind', label: 'Colorblind-safe palette', type: 'bool', def: false },
+    { k: 'screenShake', label: 'Screen shake', type: 'bool', def: true },
+    { k: 'realDice', label: 'Real dice: I roll my dice', type: 'bool', def: false },
+    { k: 'realDiceAI', label: 'Real dice: roll for the enemy too', type: 'bool', def: false },
+    { k: 'planMode', label: 'Plan mode (preview before commit)', type: 'bool', def: true },
+    { k: 'promptStyle', label: 'Controller prompts', type: 'enum', vals: ['xbox', 'playstation', 'keyboard'], labels: ['Xbox (A / B / X / Y)', 'PlayStation (Cross / Circle)', 'Keyboard keys'], def: 'xbox' }
+  ];
+  var settings = {}, settingCbs = [];
+  function defOf(k) { for (var i = 0; i < SETTING_DEFS.length; i++) if (SETTING_DEFS[i].k === k) return SETTING_DEFS[i]; return null; }
+  function coerce(d, v) {
+    if (!d) return v;
+    if (d.type === 'bool') return !!v;
+    if (d.type === 'range') { v = +v; if (!isFinite(v)) v = d.def; v = Math.round(v / d.step) * d.step; return Math.max(d.min, Math.min(d.max, v)); }
+    if (d.type === 'enum') return d.vals.indexOf(v) >= 0 ? v : d.def;
+    return v;
+  }
+  function loadSettings() {
+    var s = sGet(SETTINGS_KEY) || {};
+    settings = {};
+    SETTING_DEFS.forEach(function (d) { settings[d.k] = d.k in s ? coerce(d, s[d.k]) : d.def; });
+    for (var k in s) if (!(k in settings)) settings[k] = s[k];
+  }
+  loadSettings();
+  function saveSettings() { sSet(SETTINGS_KEY, settings); }
+  function getSetting(k) { return k === undefined ? clone(settings) : settings[k]; }
+  function setSetting(k, v) {
+    var d = defOf(k), nv = coerce(d, v), old = settings[k];
+    settings[k] = nv; saveSettings();
+    if (old !== nv) settingCbs.forEach(function (cb) { try { cb(k, nv, old); } catch (e) {} });
+    return nv;
+  }
+  function onSettingChange(fn) { if (typeof fn === 'function') settingCbs.push(fn); return function () { var i = settingCbs.indexOf(fn); if (i >= 0) settingCbs.splice(i, 1); }; }
+  function cycleSetting(k, dir) {
+    var d = defOf(k); if (!d) return;
+    if (d.type === 'bool') return setSetting(k, !settings[k]);
+    if (d.type === 'range') return setSetting(k, settings[k] + dir * d.step);
+    var i = d.vals.indexOf(settings[k]); return setSetting(k, d.vals[(i + dir + d.vals.length) % d.vals.length]);
+  }
+  function settingLabel(d) {
+    var v = settings[d.k];
+    if (d.type === 'bool') return v ? 'On' : 'Off';
+    if (d.type === 'range') return v + '%';
+    return d.labels[Math.max(0, d.vals.indexOf(v))];
+  }
+  var PROMPTS = {
+    xbox: { confirm: 'A', back: 'B', alt: 'X', info: 'Y', prevTab: 'LB', nextTab: 'RB', menu: 'Menu' },
+    playstation: { confirm: 'Cross', back: 'Circle', alt: 'Square', info: 'Triangle', prevTab: 'L1', nextTab: 'R1', menu: 'Options' },
+    keyboard: { confirm: 'Enter', back: 'Esc', alt: 'X', info: 'Y', prevTab: 'Q', nextTab: 'E', menu: 'P' }
+  };
+  function prompt(action) { var p = PROMPTS[settings.promptStyle] || PROMPTS.xbox; return p[action] || action; }
+
+  // ------------------------------------------------------------------ achievements
+  var ACH = [
+    { id: 'first_deployment', name: 'First Deployment', desc: 'Complete your first engagement.', cat: 'Service' },
+    { id: 'first_victory', name: 'First Victory', desc: 'Win an engagement.', cat: 'Service' },
+    { id: 'first_contact', name: 'First Contact', desc: 'Put an enemy operative out of action.', cat: 'Service' },
+    { id: 'confirmed_kills_10', name: 'Confirmed Kills', desc: 'Put 10 enemy operatives out of action across your career.', cat: 'Service', goal: 10, prog: 'kills' },
+    { id: 'century_of_service', name: 'Century of Service', desc: 'Put 100 enemy operatives out of action across your career.', cat: 'Service', goal: 100, prog: 'kills' },
+    { id: 'veteran_commander', name: 'Veteran Commander', desc: 'Win 10 engagements.', cat: 'Service', goal: 10, prog: 'wins' },
+    { id: 'decorated_officer', name: 'Decorated Officer', desc: 'Earn 20 other commendations.', cat: 'Service', goal: 20, prog: 'other' },
+    { id: 'clean_sweep', name: 'Clean Sweep', desc: 'Win an engagement without losing an operative.', cat: 'Combat' },
+    { id: 'last_stand', name: 'Last Stand', desc: 'Win an engagement with only one operative still standing.', cat: 'Combat' },
+    { id: 'overwhelming_force', name: 'Overwhelming Force', desc: 'Win an engagement by putting the entire enemy team out of action.', cat: 'Combat' },
+    { id: 'critical_strike', name: 'Critical Strike', desc: 'Land a critical hit on an enemy operative.', cat: 'Combat' },
+    { id: 'close_quarters', name: 'Close Quarters', desc: 'Put an enemy operative out of action in melee.', cat: 'Combat' },
+    { id: 'long_range_interdiction', name: 'Long-Range Interdiction', desc: 'Put an enemy operative out of action with a shot from 10 squares or more.', cat: 'Combat' },
+    { id: 'overwatch_discipline', name: 'Overwatch Discipline', desc: 'Put an enemy operative out of action with a Watch reaction.', cat: 'Combat' },
+    { id: 'marksman_rating', name: 'Marksman Rating', desc: 'Finish an engagement with at least 5 attacks and 75% of them hitting.', cat: 'Combat' },
+    { id: 'objective_secured', name: 'Objective Secured', desc: 'Capture an objective marker.', cat: 'Objectives' },
+    { id: 'area_denial', name: 'Area Denial', desc: 'Capture 5 objective markers in a single engagement.', cat: 'Objectives' },
+    { id: 'core_recovery', name: 'Core Recovery', desc: 'Recover the Star Core or another mission artifact.', cat: 'Objectives' },
+    { id: 'field_medic', name: 'Field Medic', desc: 'Restore health to a wounded allied operative.', cat: 'Objectives' },
+    { id: 'hardened_command', name: 'Hardened Command', desc: 'Win an engagement against the computer on Hard.', cat: 'Command' },
+    { id: 'lumen_standard', name: 'Lumen Standard', desc: 'Win an engagement as the Lumen Guard.', cat: 'Command' },
+    { id: 'rustclaw_ascendant', name: 'Rustclaw Ascendant', desc: 'Win an engagement as the Rustclaw Clan.', cat: 'Command' },
+    { id: 'combined_arms', name: 'Combined Arms', desc: 'Win at least one engagement with each faction.', cat: 'Command' },
+    { id: 'hot_seat_honors', name: 'Hot-Seat Honors', desc: 'Finish a two-player match on one device.', cat: 'Command' },
+    { id: 'joint_operations', name: 'Joint Operations', desc: 'Win a co-op engagement against the computer.', cat: 'Co-op' },
+    { id: 'coordinated_assault', name: 'Coordinated Assault', desc: 'Win a co-op engagement in which both players put an enemy operative out of action.', cat: 'Co-op' },
+    { id: 'tabletop_protocol', name: 'Tabletop Protocol', desc: 'Enter the result of a real dice roll.', cat: 'Tabletop' },
+    { id: 'honest_dice', name: 'Honest Dice', desc: 'Win an engagement played with Real Dice.', cat: 'Tabletop' },
+    { id: 'full_tabletop', name: 'Full Tabletop', desc: 'Finish an engagement in which real dice were rolled for both sides.', cat: 'Tabletop' },
+    { id: 'rehearsed_maneuver', name: 'Rehearsed Maneuver', desc: 'Confirm a planned sequence in Plan mode.', cat: 'Tabletop' },
+    { id: 'staff_planning', name: 'Staff Planning', desc: 'Confirm 25 planned sequences in Plan mode.', cat: 'Tabletop', goal: 25, prog: 'plansExecuted' },
+    { id: 'lantern_landfall', name: 'Lantern: Landfall', desc: 'Complete the first mission of Operation Lantern.', cat: 'Campaigns' },
+    { id: 'lantern_bearer', name: 'Lantern Bearer', desc: 'Complete Operation Lantern.', cat: 'Campaigns' },
+    { id: 'ember_kindled', name: 'Ember Kindled', desc: 'Complete the first mission of Operation Ember.', cat: 'Campaigns' },
+    { id: 'ember_extinguished', name: 'Ember Extinguished', desc: 'Complete Operation Ember.', cat: 'Campaigns' },
+    { id: 'flawless_campaign', name: 'Flawless Campaign', desc: 'Complete a campaign without losing a mission.', cat: 'Campaigns' }
+  ];
+  function achById(id) { for (var i = 0; i < ACH.length; i++) if (ACH[i].id === id) return ACH[i]; return null; }
+  function progOf(a) {
+    if (!a.prog) return null;
+    if (a.prog === 'other') return Object.keys(D.unlocked).filter(function (k) { return k !== 'decorated_officer'; }).length;
+    return D.stats[a.prog] || 0;
+  }
+
+  // ------------------------------------------------------------------ career data
+  var META_KEY = 'skirmish.meta';
+  function freshStats() {
+    return { matches: 0, wins: 0, losses: 0, draws: 0, winsByFaction: {}, matchesByFaction: {}, winsByDifficulty: {}, matchesByDifficulty: {},
+      kills: 0, lossesUnits: 0, attacks: 0, hits: 0, crits: 0, damageDealt: 0, damageTaken: 0, objectivesCaptured: 0, artifactsRecovered: 0,
+      operatives: {}, coopMatches: 0, coopWins: 0, hotseatMatches: 0, realDiceMatches: 0, realDiceRolls: 0, realDiceEntered: 0,
+      plansExecuted: 0, planSteps: 0, campaigns: {}, bestCampaign: null, bestWinMargin: 0, playTimeMs: 0, tutorialDone: 0 };
+  }
+  function freshData() { return { v: 1, unlocked: {}, stats: freshStats(), recent: [] }; }
+  var D = null;
+  function loadData() {
+    var d = sGet(META_KEY);
+    D = freshData();
+    if (d && typeof d === 'object') {
+      if (d.unlocked && typeof d.unlocked === 'object') D.unlocked = d.unlocked;
+      if (d.stats && typeof d.stats === 'object') { var f = freshStats(); for (var k in f) if (k in d.stats) f[k] = d.stats[k]; D.stats = f; }
+      if (Array.isArray(d.recent)) D.recent = d.recent;
+    }
+  }
+  loadData();
+  function saveData() { sSet(META_KEY, D); }
+
+  // ------------------------------------------------------------------ match tracking
+  var M = null;
+  var toastQ = [], listeners = {};
+  function fire(ev, data) { (listeners[ev] || []).forEach(function (f) { try { f(data); } catch (e) {} }); }
+  function on(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); }
+  function unlock(id) {
+    var a = achById(id); if (!a || D.unlocked[id]) return false;
+    D.unlocked[id] = now(); saveData();
+    toastQ.push(a);
+    fire('unlock', { id: a.id, name: a.name });
+    checkProgress();
+    return true;
+  }
+  function checkProgress() {
+    ACH.forEach(function (a) { if (a.prog && !D.unlocked[a.id] && progOf(a) >= a.goal) unlock(a.id); });
+  }
+  function startMatchTrack(d) {
+    d = d || {};
+    var mode = d.mode || 'vsai';
+    var humans = d.humanSides || (mode === 'hotseat' ? [0, 1] : mode === 'aivai' ? [] : [0]);
+    M = { mode: mode, coop: mode === 'coop' || !!d.coop, campaign: d.campaign || null,
+      faction: [d.faction || (d.factions && d.factions[0]) || null, d.enemyFaction || (d.factions && d.factions[1]) || null],
+      diff: d.diff || d.difficulty || 'normal', mission: d.mission || null, map: d.map || null, humans: humans,
+      realDice: !!(d.realDice !== undefined ? d.realDice : settings.realDice), t0: now(),
+      attacks: 0, hits: 0, kosBy: {}, lost: {}, captures: {}, coopKillers: {}, realBy: {}, tutorial: !!d.tutorial };
+    var S = D.stats; S.matches++;
+    humans.forEach(function (s) { var f = M.faction[s]; if (f) S.matchesByFaction[f] = (S.matchesByFaction[f] || 0) + 1; });
+    if (humans.length) S.matchesByDifficulty[M.diff] = (S.matchesByDifficulty[M.diff] || 0) + 1;
+    if (M.coop) S.coopMatches++;
+    if (mode === 'hotseat') S.hotseatMatches++;
+    if (M.realDice) S.realDiceMatches++;
+    saveData();
+  }
+  function isHumanSide(side) { return !!M && M.humans.indexOf(side) >= 0; }
+  function opRec(name, id, faction) {
+    var key = String(name || id || 'Unknown'), S = D.stats;
+    return S.operatives[key] = S.operatives[key] || { attacks: 0, hits: 0, kills: 0, uses: 0, faction: faction || null };
+  }
+  function onAttack(d) {
+    var S = D.stats;
+    var side = d.attackerSide !== undefined ? d.attackerSide : d.side;
+    if (!M) startMatchTrack({});
+    var human = d.attackerHuman !== undefined ? !!d.attackerHuman : isHumanSide(side);
+    if (!human) { if (d.damage) S.damageTaken += +d.damage || 0; return; }
+    if (d.kind === 'heal' || d.kind === 'patch') return;
+    S.attacks++; M.attacks++;
+    var hit = d.hit !== undefined ? !!d.hit : ((+d.hits || 0) + (+d.crits || 0) > 0 || (+d.damage || 0) > 0);
+    if (hit) { S.hits++; M.hits++; }
+    if ((+d.crits || 0) > 0 || d.crit) { S.crits++; unlock('critical_strike'); }
+    if (d.damage) S.damageDealt += +d.damage || 0;
+    var op = opRec(d.attacker, d.attackerId, d.attackerFaction); op.attacks++; if (hit) op.hits++;
+  }
+  function onKO(d) {
+    if (!M) startMatchTrack({});
+    var S = D.stats;
+    var vSide = d.victimSide !== undefined ? d.victimSide : d.side;
+    var kSide = d.killerSide;
+    if (kSide === undefined && vSide !== undefined) kSide = 1 - vSide;
+    var killerHuman = d.killerHuman !== undefined ? !!d.killerHuman : isHumanSide(kSide);
+    var victimHuman = d.victimHuman !== undefined ? !!d.victimHuman : isHumanSide(vSide);
+    if (killerHuman && !victimHuman) {
+      S.kills++; M.kosBy[kSide] = (M.kosBy[kSide] || 0) + 1;
+      unlock('first_contact');
+      var kind = d.kind || '';
+      if (kind === 'fight' || kind === 'melee') unlock('close_quarters');
+      if ((kind === 'shoot' || kind === 'ranged' || kind === 'watch') && +d.distance >= 10) unlock('long_range_interdiction');
+      if (d.watch || kind === 'watch') unlock('overwatch_discipline');
+      opRec(d.killer, d.killerId, d.killerFaction).kills++;
+      if (M.coop && d.owner) M.coopKillers[d.owner] = true;
+    }
+    if (victimHuman) { S.lossesUnits++; if (!killerHuman || M.mode === 'hotseat') M.lost[vSide] = (M.lost[vSide] || 0) + 1; }
+  }
+  function campaignId(c) {
+    c = String(c || '').toLowerCase();
+    if (c.indexOf('ember') >= 0) return 'ember';
+    return 'lantern';
+  }
+  var CAMP_LEN = { lantern: 7, ember: 7 };
+  function campRec(id) { var S = D.stats; return S.campaigns[id] = S.campaigns[id] || { started: 0, missionsDone: 0, missionsWon: 0, missionsLost: 0, completed: 0, best: null, runLosses: 0, runIndex: 0 }; }
+  function betterRun(a, b) {
+    if ((a.score || 0) !== (b.score || 0)) return (a.score || 0) > (b.score || 0);
+    return (a.losses || 0) < (b.losses || 0);
+  }
+  function onCampaignMission(d) {
+    var S = D.stats, id = campaignId(d.campaign), c = campRec(id);
+    var won = d.won !== undefined ? !!d.won : true;
+    var idx = d.index !== undefined ? +d.index : (d.missionIndex !== undefined ? +d.missionIndex : c.runIndex);
+    var total = d.total || CAMP_LEN[id] || 7;
+    c.missionsDone++;
+    if (won) c.missionsWon++; else { c.missionsLost++; c.runLosses++; }
+    if (idx === 0 && won) unlock(id === 'ember' ? 'ember_kindled' : 'lantern_landfall');
+    var complete = d.campaignComplete !== undefined ? !!d.campaignComplete : (won && idx >= total - 1);
+    if (complete) {
+      c.completed++;
+      unlock(id === 'ember' ? 'ember_extinguished' : 'lantern_bearer');
+      var losses = d.runLosses !== undefined ? +d.runLosses : c.runLosses;
+      if (losses === 0) unlock('flawless_campaign');
+      var run = { campaign: id, faction: d.faction || null, score: d.score !== undefined ? +d.score : null, losses: losses, at: now() };
+      if (!c.best || betterRun(run, c.best)) c.best = run;
+      if (!S.bestCampaign || betterRun(run, S.bestCampaign)) S.bestCampaign = run;
+      c.runLosses = 0; c.runIndex = 0;
+    } else c.runIndex = won ? idx + 1 : idx;
+  }
+  function endMatchTrack(d) {
+    if (!M) startMatchTrack(d);
+    var S = D.stats, m = M;
+    S.playTimeMs += Math.max(0, now() - m.t0);
+    var winner = d.winner !== undefined ? d.winner : d.winnerSide;
+    var vp = d.vp || (d.vp0 !== undefined ? [d.vp0, d.vp1] : null);
+    if (winner === undefined && vp) winner = vp[0] > vp[1] ? 0 : vp[1] > vp[0] ? 1 : -1;
+    winner = winner === undefined || winner === null ? -1 : +winner;
+    var draw = winner < 0;
+    var hot = m.mode === 'hotseat';
+    var humanWon = !draw && (hot ? true : m.humans.indexOf(winner) >= 0);
+    var humanLost = !draw && !humanWon && m.humans.length > 0;
+    if (humanWon) S.wins++; else if (humanLost) S.losses++; else if (draw && m.humans.length) S.draws++;
+    unlock('first_deployment');
+    if (humanWon) {
+      unlock('first_victory');
+      var f = d.winnerFaction || m.faction[winner] || (hot ? null : m.faction[0]);
+      if (f) { S.winsByFaction[f] = (S.winsByFaction[f] || 0) + 1; if (f === 'lumenGuard') unlock('lumen_standard'); if (f === 'rustclawClan') unlock('rustclaw_ascendant'); }
+      if (S.winsByFaction.lumenGuard && S.winsByFaction.rustclawClan) unlock('combined_arms');
+      var diff = d.diff || m.diff;
+      if (!hot) S.winsByDifficulty[diff] = (S.winsByDifficulty[diff] || 0) + 1;
+      if (diff === 'hard' && !hot) unlock('hardened_command');
+      var lost = d.unitsLost !== undefined ? +d.unitsLost : (m.lost[winner] || 0);
+      if (lost === 0 && m.humans.length) unlock('clean_sweep');
+      var aliveN = d.alive ? +d.alive[winner] : (d.unitsAlive !== undefined ? +d.unitsAlive : null);
+      if (aliveN === 1) unlock('last_stand');
+      if (d.reason === 'elim' || d.elimination || d.byElimination) unlock('overwhelming_force');
+      if (vp) S.bestWinMargin = Math.max(S.bestWinMargin, Math.abs((+vp[0] || 0) - (+vp[1] || 0)));
+      if ((m.coop || d.mode === 'coop') && !hot) {
+        S.coopWins++; unlock('joint_operations');
+        var ck = d.coopKillers ? d.coopKillers.length : Object.keys(m.coopKillers).length;
+        if (ck >= 2) unlock('coordinated_assault');
+      }
+      if (d.realDice !== undefined ? !!d.realDice : m.realDice) unlock('honest_dice');
+    }
+    if (hot) unlock('hot_seat_honors');
+    var attacks = d.attacks !== undefined ? +d.attacks : m.attacks, hits = d.hits !== undefined ? +d.hits : m.hits;
+    if (attacks >= 5 && hits / attacks >= 0.75 && m.humans.length) unlock('marksman_rating');
+    var rb = d.realDiceSides ? d.realDiceSides.length : Object.keys(m.realBy).length;
+    if (rb >= 2) unlock('full_tabletop');
+    if (d.campaignMissionDone) onCampaignMission(typeof d.campaignMissionDone === 'object' ? d.campaignMissionDone : { campaign: m.campaign, won: humanWon });
+    M = null;
+    D.recent.unshift({ at: now(), mode: m.mode, faction: m.faction[0], diff: m.diff, mission: m.mission, result: !m.humans.length ? 'none' : draw ? 'draw' : humanWon ? 'win' : 'loss', vp: vp ? [vp[0], vp[1]] : null });
+    D.recent = D.recent.slice(0, 10);
+  }
+
+  function emit(ev, d) {
+    d = d || {};
+    try {
+      switch (ev) {
+        case 'match_start': startMatchTrack(d); break;
+        case 'match_end': endMatchTrack(d); break;
+        case 'attack': onAttack(d); break;
+        case 'ko': case 'unit_ko': onKO(d); break;
+        case 'objective_captured': {
+          if (!M) startMatchTrack({});
+          var human = d.human !== undefined ? !!d.human : isHumanSide(d.side);
+          if (human) { D.stats.objectivesCaptured++; M.captures[d.side] = (M.captures[d.side] || 0) + 1; unlock('objective_secured'); if (M.captures[d.side] >= 5) unlock('area_denial'); if (d.kind === 'artifact') { D.stats.artifactsRecovered++; unlock('core_recovery'); } }
+          break; }
+        case 'artifact_recovered': {
+          if (d.human !== undefined ? !!d.human : (M ? isHumanSide(d.side) : true)) { D.stats.artifactsRecovered++; unlock('core_recovery'); } break; }
+        case 'heal': {
+          if (d.human !== undefined ? !!d.human : (M ? isHumanSide(d.side) : true)) unlock('field_medic'); break; }
+        case 'campaign_mission_done': onCampaignMission(d); break;
+        case 'campaign_complete': { var dd = clone(d); dd.campaignComplete = true; if (dd.index === undefined) dd.index = (dd.total || 7) - 1; onCampaignMission(dd); break; }
+        case 'campaign_start': { var c = campRec(campaignId(d.campaign)); c.started++; c.runLosses = 0; c.runIndex = 0; break; }
+        case 'real_dice_roll': {
+          D.stats.realDiceRolls++;
+          if (!d.auto) { D.stats.realDiceEntered++; unlock('tabletop_protocol'); }
+          if (M && !d.auto) M.realBy[d.side !== undefined ? d.side : 0] = true;
+          break; }
+        case 'plan_executed': {
+          D.stats.plansExecuted++; D.stats.planSteps += +(d.steps || d.stepCount || 0) || 0; unlock('rehearsed_maneuver'); break; }
+        case 'operative_activated': {
+          if (d.human !== undefined ? !!d.human : isHumanSide(d.side)) opRec(d.name || d.operative, d.id, d.faction).uses++; break; }
+        case 'tutorial_complete': D.stats.tutorialDone++; break;
+        case 'achievement_unlock': unlock(d.id); break;
+        default: break;
+      }
+      saveData(); checkProgress();
+    } catch (e) { if (root.SKIRMISH_META_DEBUG && root.console) console.error('meta.emit', ev, e); }
+    fire(ev, d); fire('*', { event: ev, data: d });
+    return true;
+  }
+
+  // ------------------------------------------------------------------ save slots
+  var NSLOT = 3, core = null;
+  function slotKey(n) { return 'skirmish.slot.' + n; }
+  function validSlot(n) { n = +n; return n >= 1 && n <= NSLOT ? n : null; }
+  var B32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  function decodeMissionCode(code) {
+    code = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!code) return null;
+    var bits = ''; for (var i = 0; i < code.length; i++) { var v = B32.indexOf(code[i]); if (v < 0) return null; var b = v.toString(2); while (b.length < 5) b = '0' + b; bits += b; }
+    var need = 4 + 6 * 15 + 5; if (bits.length < need) return null;
+    var p = 0; function rd(w) { var v = parseInt(bits.substr(p, w), 2); p += w; return v; }
+    var body = bits.substr(0, need - 5), sum = 0; for (var k = 0; k < body.length; k++) sum = (sum * 3 + (body[k] === '1' ? 1 : 0)) % 32;
+    var perks = ['tough', 'aim', 'melee', 'fleet', 'armor', 'gun'];
+    var c = { faction: rd(1) ? 'rustclawClan' : 'lumenGuard', idx: rd(3), ops: [] };
+    for (var o = 0; o < 6; o++) { var op = { xp: rd(5), perks: [], hurt: false }; for (var q = 0; q < 3; q++) { var n = rd(3); if (n > 0 && n <= perks.length) op.perks.push(perks[n - 1]); } op.hurt = !!rd(1); c.ops.push(op); }
+    if (rd(5) !== sum) return null;
+    if (c.idx > 7) return null;
+    return c;
+  }
+  function utf8(s) { return unescape(encodeURIComponent(s)); }
+  function unutf8(s) { try { return decodeURIComponent(escape(s)); } catch (e) { return s; } }
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  function b64enc(str) {
+    var out = ''; for (var i = 0; i < str.length; i += 3) {
+      var a = str.charCodeAt(i), hb = i + 1 < str.length, hc = i + 2 < str.length;
+      var b = hb ? str.charCodeAt(i + 1) : 0, c = hc ? str.charCodeAt(i + 2) : 0;
+      var n = (a << 16) | (b << 8) | c;
+      out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + (hb ? B64[(n >> 6) & 63] : '') + (hc ? B64[n & 63] : '');
+    } return out;
+  }
+  function b64dec(s) {
+    s = s.replace(/[^A-Za-z0-9\-_]/g, ''); var out = '', buf = 0, bits = 0;
+    for (var i = 0; i < s.length; i++) { var v = B64.indexOf(s[i]); if (v < 0) return null; buf = (buf << 6) | v; bits += 6; if (bits >= 8) { bits -= 8; out += String.fromCharCode((buf >> bits) & 255); } }
+    return out;
+  }
+  function checksum(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return h.toString(36).toUpperCase(); }
+  var CODE_PREFIX = 'SKM1.';
+  function encodeSlotCode(slot) {
+    var body = b64enc(utf8(JSON.stringify({ v: 1, name: slot.name, data: slot.data, savedAt: slot.savedAt })));
+    return (CODE_PREFIX + body + '.' + checksum(body)).replace(/(.{48})/g, '$1 ').trim();
+  }
+  function decodeSlotCode(code) {
+    code = String(code || '').replace(/\s+/g, '');
+    if (code.slice(0, 5).toUpperCase() !== CODE_PREFIX) return null;
+    var parts = code.split('.'); if (parts.length !== 3) return null;
+    if (checksum(parts[1]) !== parts[2].toUpperCase()) return null;
+    try { var p = JSON.parse(unutf8(b64dec(parts[1]))); if (!p || typeof p !== 'object' || !p.data) return null; return p; } catch (e) { return null; }
+  }
+  function readSlot(n) { n = validSlot(n); if (!n) return null; var s = sGet(slotKey(n)); return s && typeof s === 'object' ? s : null; }
+  function coreCampaignSnapshot() {
+    if (core && typeof core.campaign === 'function') { try { var cc = core.campaign(); if (cc && cc.ops) return cc; } catch (e) {} }
+    try { var c = JSON.parse(rawGet('projectSkirmishCampaign1') || 'null'); return c && c.ops ? c : null; } catch (e) { return null; }
+  }
+  function slotSummary(s) {
+    var d = s.data || {}, parts = [];
+    var c = d.campaign;
+    if (c && c.ops) parts.push('Lantern ' + Math.min((c.idx || 0) + 1, 7) + '/7, ' + (c.faction === 'rustclawClan' ? 'Rustclaw Clan' : 'Lumen Guard'));
+    if (d.ember) parts.push('Ember ' + Math.min((d.ember.idx || 0) + 1, 7) + '/7');
+    if (d.missionCode && !c) parts.push('Mission code on file');
+    return parts.join(' | ') || 'No campaign in progress';
+  }
+  function listSlots() {
+    var out = [];
+    for (var n = 1; n <= NSLOT; n++) { var s = readSlot(n); out.push({ slot: n, empty: !s, name: s ? s.name : 'Empty slot', savedAt: s ? s.savedAt : null, summary: s ? slotSummary(s) : '' }); }
+    return out;
+  }
+  function saveSlot(n, data, name) {
+    n = validSlot(n); if (!n) return null;
+    var old = readSlot(n);
+    var d;
+    if (data !== undefined) d = clone(data);
+    else { d = { campaign: coreCampaignSnapshot() }; if (core && typeof core.campaignCode === 'function') { try { var mc = core.campaignCode(); if (mc) d.missionCode = mc; } catch (e) {} } }
+    var s = { v: 1, slot: n, name: String(name || (old && old.name) || ('Slot ' + n)).slice(0, 20), savedAt: now(), data: d || {} };
+    sSet(slotKey(n), s); sSet('skirmish.slot.active', n);
+    return clone(s);
+  }
+  function loadSlot(n, opts) {
+    n = validSlot(n); var s = readSlot(n); if (!s) return null;
+    opts = opts || {};
+    if (opts.apply !== false && s.data && s.data.campaign) {
+      try { storage().setItem('projectSkirmishCampaign1', JSON.stringify(s.data.campaign)); } catch (e) {}
+      if (core && typeof core.campaign === 'function') { try { core.campaign(clone(s.data.campaign)); } catch (e) {} }
+    }
+    sSet('skirmish.slot.active', n);
+    fire('slot_load', clone(s));
+    return clone(s);
+  }
+  function renameSlot(n, name) { n = validSlot(n); var s = readSlot(n); if (!s) return false; name = String(name || '').trim().slice(0, 20); if (!name) return false; s.name = name; sSet(slotKey(n), s); return true; }
+  function deleteSlot(n) { n = validSlot(n); if (!n) return false; sDel(slotKey(n)); return true; }
+  function exportSlot(n) { var s = readSlot(n); return s ? encodeSlotCode(s) : ''; }
+  function importSlot(n, code) {
+    n = validSlot(n); if (!n) return { ok: false, error: 'Invalid slot.' };
+    var p = decodeSlotCode(code);
+    if (p) { var s = { v: 1, slot: n, name: String(p.name || ('Slot ' + n)).slice(0, 20), savedAt: now(), data: p.data }; sSet(slotKey(n), s); return { ok: true, kind: 'slot', slot: clone(s) }; }
+    var c = null;
+    if (core && typeof core.decodeCampaign === 'function') { try { c = core.decodeCampaign(code); } catch (e) { c = null; } }
+    if (!c) c = decodeMissionCode(code);
+    if (c) { var old = readSlot(n); var s2 = { v: 1, slot: n, name: (old && old.name) || ('Slot ' + n), savedAt: now(), data: { campaign: c, missionCode: String(code).toUpperCase().replace(/\s+/g, '') } }; sSet(slotKey(n), s2); return { ok: true, kind: 'mission', slot: clone(s2) }; }
+    return { ok: false, error: 'That code does not check out. Look for a typo.' };
+  }
+  function activeSlot() { return sGet('skirmish.slot.active') || null; }
+
+  // ------------------------------------------------------------------ UI
+  var canvas = null, ctx = null;
+  var W = 1280, H = 800;
+  var PAL = { bone: '#e6dcc6', dim: '#9a9486', brass: '#c9a45c', brassHi: '#e8c98a', teal: '#5fb3a9', red: '#d0563e', green: '#8fbf6a', line: 'rgba(230,220,198,0.16)', panel: 'rgba(22,25,27,0.98)' };
+  var SERIF = 'Georgia, "Times New Roman", serif';
+  var UI = { screen: null, focus: 0, scroll: 0, lastInput: 'mouse', mouse: null, confirm: null, edit: null, msg: null, msgOk: false, achCat: 0, slotSel: 1, exportText: '', statTab: 0 };
+  var BTN = [];
+  var CATS = ['All', 'Service', 'Combat', 'Objectives', 'Command', 'Co-op', 'Tabletop', 'Campaigns'];
+  var SECTIONS = ['achievements', 'stats', 'saves', 'settings'];
+  var SECTION_NAMES = ['Achievements', 'Stats', 'Save Slots', 'Settings'];
+
+  function rr(x, y, w, h, r, fill, stroke, lw) {
+    ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+    if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = lw || 2; ctx.stroke(); }
+  }
+  function txt(s, x, y, size, col, align, bold, maxW, serif) {
+    ctx.font = (bold ? 'bold ' : '') + size + 'px ' + (serif ? SERIF : '"Trebuchet MS", Verdana, sans-serif');
+    ctx.fillStyle = col || PAL.bone; ctx.textAlign = align || 'left'; ctx.textBaseline = 'middle';
+    s = String(s); if (maxW) ctx.fillText(s, x, y, maxW); else ctx.fillText(s, x, y);
+  }
+  function wrapT(s, maxW, size) {
+    ctx.font = size + 'px "Trebuchet MS", Verdana, sans-serif';
+    var words = String(s).split(' '), lines = [], cur = '';
+    words.forEach(function (w) { var t = cur ? cur + ' ' + w : w; if (ctx.measureText(t).width > maxW && cur) { lines.push(cur); cur = w; } else cur = t; });
+    if (cur) lines.push(cur); return lines;
+  }
+  function brassFrame(x, y, w, h, r) {
+    var g = ctx.createLinearGradient(x, y, x + w, y + h);
+    if (g && g.addColorStop) { g.addColorStop(0, '#f0d79a'); g.addColorStop(0.5, '#9c7a3c'); g.addColorStop(1, '#e2c27e'); } else g = PAL.brass;
+    rr(x, y, w, h, r || 8, null, g, 3);
+    rr(x + 5, y + 5, w - 10, h - 10, Math.max(2, (r || 8) - 3), null, 'rgba(201,164,92,0.45)', 1);
+  }
+  function shade(hex, f) { var n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255; if (f < 0) { r *= 1 + f; g *= 1 + f; b *= 1 + f; } else { r += (255 - r) * f; g += (255 - g) * f; b += (255 - b) * f; } return 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')'; }
+  function focusables() { var out = []; BTN.forEach(function (b, i) { if (b.enabled) out.push(i); }); return out; }
+  function btn(id, x, y, w, h, label, o) {
+    o = o || {};
+    var idx = BTN.length; BTN.push({ id: id, x: x, y: y, w: w, h: h, enabled: o.enabled !== false });
+    var hov = UI.mouse && UI.lastInput === 'mouse' && UI.mouse.x >= x && UI.mouse.x <= x + w && UI.mouse.y >= y && UI.mouse.y <= y + h;
+    var foc = UI.lastInput !== 'mouse' && focusables()[UI.focus] === idx;
+    var base = o.col || '#2b3033';
+    var fill = o.enabled === false ? '#2a2d30' : (o.active ? shade(base, 0.3) : (hov || foc ? shade(base, 0.22) : base));
+    ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 6; ctx.shadowOffsetY = 3; rr(x, y, w, h, 7, fill); ctx.restore();
+    rr(x + 0.5, y + 0.5, w - 1, h - 1, 7, null, foc ? PAL.brassHi : o.active ? PAL.brass : 'rgba(201,164,92,0.28)', foc || o.active ? 2.5 : 1.2);
+    txt(label, x + w / 2, y + h / 2 + 1, o.size || 15, o.enabled === false ? '#777' : PAL.bone, 'center', true, w - 10);
+  }
+
+  function screenBg() {
+    var g = ctx.createLinearGradient(0, 0, 0, H);
+    if (g && g.addColorStop) { g.addColorStop(0, '#1d2023'); g.addColorStop(1, '#0e1011'); ctx.fillStyle = g; } else ctx.fillStyle = '#16181a';
+    ctx.fillRect(0, 0, W, H);
+    ctx.save(); ctx.globalAlpha = 0.05; for (var i = 0; i < 32; i++) { ctx.fillStyle = i % 2 ? '#fff' : '#c9a45c'; ctx.fillRect(0, i * 26, W, 1); } ctx.restore();
+    var r = ctx.createRadialGradient(W / 2, H / 2, 200, W / 2, H / 2, 850);
+    if (r && r.addColorStop) { r.addColorStop(0, 'rgba(0,0,0,0)'); r.addColorStop(1, 'rgba(0,0,0,0.7)'); ctx.fillStyle = r; ctx.fillRect(0, 0, W, H); }
+  }
+  function header(title, sub) {
+    txt(title, W / 2, 56, 38, PAL.bone, 'center', true, null, true);
+    ctx.strokeStyle = PAL.brass; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(W / 2 - 220, 84); ctx.lineTo(W / 2 + 220, 84); ctx.stroke();
+    ctx.save(); ctx.translate(W / 2, 84); ctx.rotate(Math.PI / 4); ctx.fillStyle = PAL.brass; ctx.fillRect(-4, -4, 8, 8); ctx.restore();
+    if (sub) txt(sub, W / 2, 102, 14, PAL.dim, 'center');
+  }
+  function footerHints() {
+    var pad = UI.lastInput === 'pad';
+    var ok = pad ? prompt('confirm') : 'Enter', back = pad ? prompt('back') : 'Esc', sec = pad ? prompt('prevTab') + ' / ' + prompt('nextTab') : 'Q / E', tab = pad ? prompt('alt') + ' / ' + prompt('info') : 'Tab';
+    txt(ok + ': select     ' + back + ': back     ' + sec + ': switch screen     ' + tab + ': next tab     Mouse / touch: tap', W / 2, H - 20, 13, PAL.dim, 'center');
+  }
+  function tabsBar(names, cur, y, prefix) {
+    var tw = Math.min(180, (1100 - (names.length - 1) * 8) / names.length), x0 = W / 2 - (names.length * tw + (names.length - 1) * 8) / 2;
+    names.forEach(function (n, i) { btn(prefix + i, x0 + i * (tw + 8), y, tw, 34, n, { active: i === cur, col: '#23282b', size: 13 }); });
+  }
+
+  function achList() { var c = CATS[UI.achCat]; return ACH.filter(function (a) { return c === 'All' || a.cat === c; }); }
+  function drawAchievements() {
+    var n = Object.keys(D.unlocked).length;
+    header('COMMENDATIONS', n + ' of ' + ACH.length + ' earned');
+    tabsBar(CATS, UI.achCat, 116, 'tab:');
+    var list = achList(), cols = 2, cw = 570, ch = 72, x0 = W / 2 - (cols * cw + 16) / 2, y0 = 164;
+    var rows = Math.ceil(list.length / cols), vis = 7;
+    UI.scroll = Math.max(0, Math.min(UI.scroll, Math.max(0, rows - vis)));
+    list.forEach(function (a, i) {
+      var r = Math.floor(i / cols) - UI.scroll; if (r < 0 || r >= vis) return;
+      var x = x0 + (i % cols) * (cw + 16), y = y0 + r * (ch + 8), got = !!D.unlocked[a.id];
+      rr(x, y, cw, ch, 6, got ? 'rgba(201,164,92,0.10)' : 'rgba(0,0,0,0.35)', got ? PAL.brass : PAL.line, got ? 1.8 : 1);
+      var mx = x + 38, my = y + ch / 2;
+      ctx.beginPath(); ctx.arc(mx, my, 22, 0, Math.PI * 2); ctx.fillStyle = got ? '#3a3123' : '#1c1f21'; ctx.fill(); ctx.strokeStyle = got ? PAL.brass : '#444'; ctx.lineWidth = 2; ctx.stroke();
+      if (got) { ctx.save(); ctx.translate(mx, my); ctx.rotate(Math.PI / 4); ctx.fillStyle = PAL.brass; ctx.fillRect(-9, -9, 18, 18); ctx.restore(); }
+      else txt('-', mx, my, 18, '#555', 'center', true);
+      txt(a.name.toUpperCase(), x + 74, y + 19, 16, got ? PAL.brassHi : PAL.dim, 'left', true, cw - 200, true);
+      txt(a.cat.toUpperCase(), x + cw - 14, y + 19, 11, PAL.dim, 'right', true);
+      wrapT(a.desc, cw - 90, 13).slice(0, 2).forEach(function (l, k) { txt(l, x + 74, y + 41 + k * 16, 13, got ? PAL.bone : '#7d7a72', 'left'); });
+      if (a.prog && !got) { var v = Math.min(a.goal, progOf(a)); txt(v + ' / ' + a.goal, x + cw - 14, y + ch - 14, 12, PAL.brass, 'right', true); }
+      if (got) { var dt = new Date(D.unlocked[a.id]); txt('Earned ' + (dt.getMonth() + 1) + '/' + dt.getDate() + '/' + dt.getFullYear(), x + cw - 14, y + ch - 14, 11, PAL.dim, 'right'); }
+    });
+    if (rows > vis) txt('Rows ' + (UI.scroll + 1) + '-' + Math.min(rows, UI.scroll + vis) + ' of ' + rows + '   (Up / Down or scroll)', W / 2, y0 + vis * (ch + 8) + 2, 12, PAL.dim, 'center');
+  }
+
+  function pct(a, b) { return b ? Math.round(100 * a / b) + '%' : '-'; }
+  function factionName(f) { return f === 'lumenGuard' ? 'Lumen Guard' : f === 'rustclawClan' ? 'Rustclaw Clan' : f || 'Unknown'; }
+  function favOperative() {
+    var best = null, S = D.stats;
+    Object.keys(S.operatives).forEach(function (k) { var o = S.operatives[k], sc = (o.uses || 0) * 2 + (o.kills || 0) * 3 + (o.attacks || 0); if (!best || sc > best.sc) best = { name: k, sc: sc, o: o }; });
+    return best;
+  }
+  function fmtTime(ms) { var m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min'; }
+  function runText(b) { return b ? (b.score !== null && b.score !== undefined ? 'score ' + b.score + ', ' : '') + b.losses + ' mission losses' + (b.faction ? ', ' + factionName(b.faction) : '') : '-'; }
+  function statRows(tab) {
+    var S = D.stats, rows = [];
+    if (tab === 0) {
+      rows.push(['Engagements fought', S.matches], ['Victories', S.wins], ['Defeats', S.losses], ['Draws', S.draws], ['Win rate', pct(S.wins, S.wins + S.losses + S.draws)]);
+      ['lumenGuard', 'rustclawClan'].forEach(function (f) { rows.push([factionName(f) + ': wins / fought', (S.winsByFaction[f] || 0) + ' / ' + (S.matchesByFaction[f] || 0)]); });
+      Object.keys(S.winsByFaction).forEach(function (f) { if (f !== 'lumenGuard' && f !== 'rustclawClan') rows.push([factionName(f) + ': wins', S.winsByFaction[f]]); });
+      ['easy', 'normal', 'hard'].forEach(function (d) { rows.push([d.charAt(0).toUpperCase() + d.slice(1) + ' difficulty: wins / fought', (S.winsByDifficulty[d] || 0) + ' / ' + (S.matchesByDifficulty[d] || 0)]); });
+      rows.push(['Best victory margin (VP)', S.bestWinMargin], ['Time in the field', fmtTime(S.playTimeMs)]);
+    } else if (tab === 1) {
+      rows.push(['Enemy operatives put out of action', S.kills], ['Own operatives lost', S.lossesUnits], ['Attacks made', S.attacks], ['Attacks that hit', S.hits], ['Accuracy', pct(S.hits, S.attacks)], ['Critical hits', S.crits], ['Damage dealt', S.damageDealt], ['Damage taken', S.damageTaken]);
+      rows.push(['Objectives captured', S.objectivesCaptured], ['Artifacts recovered', S.artifactsRecovered]);
+      var fo = favOperative(); rows.push(['Favourite operative', fo ? fo.name + '  (' + (fo.o.kills || 0) + ' out of action, ' + (fo.o.attacks || 0) + ' attacks)' : '-']);
+      Object.keys(S.operatives).sort(function (a, b) { return (S.operatives[b].kills || 0) - (S.operatives[a].kills || 0); }).slice(0, 4).forEach(function (k, i) { rows.push(['Top operative #' + (i + 1), k + '  |  ' + (S.operatives[k].kills || 0) + ' out of action  |  accuracy ' + pct(S.operatives[k].hits, S.operatives[k].attacks)]); });
+    } else {
+      rows.push(['Co-op engagements / wins', S.coopMatches + ' / ' + S.coopWins], ['Hot-seat matches', S.hotseatMatches], ['Real Dice engagements', S.realDiceMatches], ['Real dice rolls entered', S.realDiceEntered + ' / ' + S.realDiceRolls], ['Planned sequences confirmed', S.plansExecuted], ['Planned steps executed', S.planSteps], ['Training drills completed', S.tutorialDone]);
+      [['lantern', 'Operation Lantern'], ['ember', 'Operation Ember']].forEach(function (c) {
+        var r = S.campaigns[c[0]];
+        rows.push([c[1] + ': runs started / completed', r ? r.started + ' / ' + r.completed : '0 / 0']);
+        rows.push([c[1] + ': missions won / lost', r ? r.missionsWon + ' / ' + r.missionsLost : '0 / 0']);
+        rows.push([c[1] + ': best run', runText(r && r.best)]);
+      });
+      var b = S.bestCampaign; rows.push(['Best campaign run overall', b ? (b.campaign === 'ember' ? 'Operation Ember' : 'Operation Lantern') + ', ' + runText(b) : '-']);
+      if (D.recent.length) { rows.push(['Recent engagements', '']); D.recent.slice(0, 3).forEach(function (r) { rows.push(['    ' + (r.mission || r.mode) + '  |  ' + factionName(r.faction) + '  |  ' + r.diff, r.result.toUpperCase() + (r.vp ? '  ' + r.vp[0] + '-' + r.vp[1] : '')]); }); }
+    }
+    return rows;
+  }
+  function drawStats() {
+    header('SERVICE RECORD', 'Career statistics across every engagement');
+    tabsBar(['Overview', 'Combat', 'Modes & Campaigns'], UI.statTab, 116, 'tab:');
+    var rows = statRows(UI.statTab), x = 200, y = 168, w = 880, rh = 32;
+    rr(x, y - 6, w, Math.min(rows.length, 17) * rh + 12, 8, 'rgba(0,0,0,0.35)', PAL.line, 1);
+    rows.slice(0, 17).forEach(function (r, i) {
+      var yy = y + i * rh + rh / 2;
+      if (i % 2) { ctx.fillStyle = 'rgba(255,255,255,0.025)'; ctx.fillRect(x + 6, y + i * rh, w - 12, rh); }
+      txt(r[0], x + 24, yy, 15, PAL.bone, 'left', false, 520);
+      txt(r[1], x + w - 24, yy, 16, PAL.brassHi, 'right', true, 340);
+    });
+  }
+
+  function drawSaves() {
+    header('SAVE SLOTS', 'Save, load, rename or delete a slot. Export a slot as a text code, or import a slot code or campaign mission code.');
+    var slots = listSlots(), cw = 370, x0 = W / 2 - (3 * cw + 2 * 20) / 2, y0 = 124;
+    slots.forEach(function (s, i) {
+      var x = x0 + i * (cw + 20), sel = UI.slotSel === s.slot, act = activeSlot() === s.slot;
+      rr(x, y0, cw, 236, 8, sel ? 'rgba(201,164,92,0.10)' : 'rgba(0,0,0,0.35)', sel ? PAL.brass : PAL.line, sel ? 2 : 1);
+      txt('SLOT ' + s.slot, x + 18, y0 + 24, 13, PAL.brass, 'left', true);
+      if (act && !s.empty) txt('LAST USED', x + cw - 18, y0 + 24, 11, PAL.teal, 'right', true);
+      txt(s.empty ? 'Empty slot' : s.name, x + 18, y0 + 56, 24, s.empty ? PAL.dim : PAL.bone, 'left', true, cw - 36, true);
+      txt(s.summary, x + 18, y0 + 88, 13, PAL.dim, 'left', false, cw - 36);
+      if (!s.empty) { var dt = new Date(s.savedAt); txt('Saved ' + dt.toLocaleString(), x + 18, y0 + 108, 12, PAL.dim, 'left', false, cw - 36); }
+      var bw = (cw - 36 - 10) / 2;
+      btn('sv:save:' + s.slot, x + 18, y0 + 130, bw, 44, s.empty ? 'Save here' : 'Overwrite', { col: '#3a3123', size: 14 });
+      btn('sv:load:' + s.slot, x + 18 + bw + 10, y0 + 130, bw, 44, 'Load', { col: '#243a36', size: 14, enabled: !s.empty });
+      btn('sv:ren:' + s.slot, x + 18, y0 + 182, bw, 44, 'Rename', { col: '#2b3033', size: 14, enabled: !s.empty });
+      btn('sv:del:' + s.slot, x + 18 + bw + 10, y0 + 182, bw, 44, 'Delete', { col: '#3d2622', size: 14, enabled: !s.empty });
+    });
+    var sy = 376, px = x0, pw = 3 * cw + 40;
+    rr(px, sy, pw, 380, 8, 'rgba(0,0,0,0.35)', PAL.line, 1);
+    txt('TRANSFER CODES  |  SLOT ' + UI.slotSel, px + 20, sy + 26, 14, PAL.brass, 'left', true);
+    for (var k = 1; k <= 3; k++) btn('sv:pick' + k, px + pw - 340 + (k - 1) * 110, sy + 10, 100, 32, 'Slot ' + k, { active: UI.slotSel === k, size: 13 });
+    btn('sv:export', px + 20, sy + 54, 220, 44, 'Export slot ' + UI.slotSel, { col: '#3a3123' });
+    btn('sv:import', px + 252, sy + 54, 220, 44, 'Import into slot ' + UI.slotSel, { col: '#243a36' });
+    btn('sv:copy', px + 484, sy + 54, 200, 44, 'Copy code', { col: '#2b3033', enabled: !!UI.exportText });
+    rr(px + 20, sy + 112, pw - 40, 190, 6, 'rgba(0,0,0,0.5)', 'rgba(201,164,92,0.35)', 1);
+    var code = UI.exportText || '';
+    if (!code) txt('Exported codes appear here.', px + 34, sy + 207, 13, PAL.dim, 'left');
+    else { var lines = code.match(/.{1,84}/g) || []; ctx.font = '14px Consolas, Menlo, monospace'; ctx.fillStyle = PAL.bone; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; lines.slice(0, 8).forEach(function (l, i) { ctx.fillText(l, px + 34, sy + 128 + i * 21); }); }
+    txt('Import accepts an exported slot code (starts with SKM1) or a campaign mission code.', px + 20, sy + 322, 12, PAL.dim, 'left');
+    if (UI.msg) txt(UI.msg, px + 20, sy + 350, 14, UI.msgOk ? PAL.green : PAL.red, 'left', true);
+  }
+
+  function drawSettings() {
+    header('SETTINGS', 'Changes apply immediately and are saved');
+    var x = 250, w = 780, y0 = 120, rh = 54;
+    SETTING_DEFS.forEach(function (d, i) {
+      var y = y0 + i * rh;
+      rr(x, y, w, rh - 8, 6, i % 2 ? 'rgba(255,255,255,0.025)' : 'rgba(0,0,0,0.3)', PAL.line, 1);
+      txt(d.label, x + 20, y + (rh - 8) / 2, 16, PAL.bone, 'left', false, 380);
+      var cx = x + 420;
+      btn('st:dec:' + d.k, cx, y + 5, 40, rh - 18, '<', { col: '#2b3033', size: 18 });
+      btn('st:val:' + d.k, cx + 46, y + 5, 230, rh - 18, settingLabel(d), { col: '#23282b', size: 15 });
+      btn('st:inc:' + d.k, cx + 282, y + 5, 40, rh - 18, '>', { col: '#2b3033', size: 18 });
+      if (d.type === 'range') { var v = settings[d.k]; ctx.fillStyle = '#111'; ctx.fillRect(cx + 46, y + rh - 11, 230, 3); ctx.fillStyle = PAL.brass; ctx.fillRect(cx + 46, y + rh - 11, 230 * v / 100, 3); }
+    });
+    var yb = y0 + SETTING_DEFS.length * rh + 6;
+    btn('st:reset', x, yb, 240, 40, 'Restore defaults', { col: '#3d2622', size: 14 });
+    btn('st:resetstats', x + 260, yb, 280, 40, 'Reset stats & commendations', { col: '#3d2622', size: 14 });
+  }
+
+  var KEYS_IMPORT = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.: '.split('');
+  var KEYS_NAME = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789- '.split('');
+  function drawEdit() {
+    var E = UI.edit; ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
+    var imp = E.mode === 'import', w = 900, h = imp ? 640 : 540, x = W / 2 - w / 2, y = H / 2 - h / 2;
+    rr(x, y, w, h, 10, PAL.panel); brassFrame(x, y, w, h, 10);
+    txt(E.title, W / 2, y + 40, 26, PAL.bone, 'center', true, null, true);
+    rr(x + 30, y + 70, w - 60, imp ? 120 : 54, 6, 'rgba(0,0,0,0.5)', PAL.brass, 1.5);
+    var t = E.text + '_';
+    if (imp) { var ls = t.match(/.{1,76}/g) || ['_']; ctx.font = '15px Consolas, Menlo, monospace'; ctx.fillStyle = PAL.bone; ctx.textAlign = 'left'; ctx.textBaseline = 'middle'; ls.slice(-5).forEach(function (l, i) { ctx.fillText(l, x + 44, y + 88 + i * 21); }); }
+    else txt(t, W / 2, y + 97, 22, PAL.bone, 'center', true, w - 80);
+    if (E.err) txt(E.err, W / 2, y + (imp ? 204 : 140), 13, PAL.red, 'center', true);
+    var ky = y + (imp ? 218 : 160), kw = 76, kh = 48, cols = 10;
+    (imp ? KEYS_IMPORT : KEYS_NAME).forEach(function (k, i) { var kx = W / 2 - (cols * kw + (cols - 1) * 6) / 2 + (i % cols) * (kw + 6), yy = ky + Math.floor(i / cols) * (kh + 8); btn('ed:k:' + (k === ' ' ? 'SP' : k), kx, yy, kw, kh, k === ' ' ? 'Space' : k, { col: '#2b3033', size: 17 }); });
+    var by = y + h - 72;
+    btn('ed:del', W / 2 - 330, by, 200, 46, 'Delete', { col: '#2b3033' });
+    btn('ed:ok', W / 2 - 100, by, 200, 46, imp ? 'Import' : 'Save', { col: '#3a3123' });
+    btn('ed:cancel', W / 2 + 130, by, 200, 46, 'Cancel', { col: '#2b3033' });
+    txt('Type on the keyboard, paste with Ctrl+V, or pick characters with the mouse or controller.', W / 2, y + h - 14, 12, PAL.dim, 'center');
+  }
+  function drawConfirm() {
+    var C = UI.confirm; ctx.fillStyle = 'rgba(0,0,0,0.72)'; ctx.fillRect(0, 0, W, H);
+    var w = 640, h = 250, x = W / 2 - w / 2, y = H / 2 - h / 2;
+    rr(x, y, w, h, 10, PAL.panel); brassFrame(x, y, w, h, 10);
+    txt(C.title, W / 2, y + 50, 26, PAL.bone, 'center', true, null, true);
+    wrapT(C.text, w - 80, 15).forEach(function (l, i) { txt(l, W / 2, y + 95 + i * 20, 15, PAL.dim, 'center'); });
+    btn('cf:yes', W / 2 - 250, y + h - 80, 230, 50, C.yes || 'Confirm', { col: '#3d2622' });
+    btn('cf:no', W / 2 + 20, y + h - 80, 230, 50, 'Cancel', { col: '#2b3033' });
+  }
+
+  function drawScreen() {
+    BTN = [];
+    screenBg();
+    SECTION_NAMES.forEach(function (n, i) { btn('sec:' + i, W - 4 * 128 - 16 + i * 128, 10, 120, 28, n, { active: SECTIONS[i] === UI.screen, col: '#23282b', size: 12 }); });
+    btn('back', 16, 10, 100, 28, 'Back', { col: '#23282b', size: 12 });
+    if (UI.screen === 'achievements') drawAchievements();
+    else if (UI.screen === 'stats') drawStats();
+    else if (UI.screen === 'saves') drawSaves();
+    else if (UI.screen === 'settings') drawSettings();
+    if (UI.confirm) { BTN = []; drawConfirm(); }
+    else if (UI.edit) { BTN = []; drawEdit(); }
+    footerHints();
+  }
+
+  var toastCur = null;
+  function clockNow() { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : now(); }
+  var toastPauseT = 0;
+  function drawToast(tOverride) {
+    if (UI.screen) { toastPauseT = tOverride !== undefined ? tOverride : clockNow(); return; }
+    if (toastPauseT && toastCur) { toastCur.t0 += (tOverride !== undefined ? tOverride : clockNow()) - toastPauseT; }
+    toastPauseT = 0;
+    var t = tOverride !== undefined ? tOverride : clockNow();
+    if (!toastCur && toastQ.length) toastCur = { a: toastQ.shift(), t0: t };
+    if (!toastCur) return;
+    var el = t - toastCur.t0, dur = 4200;
+    if (el > dur) { toastCur = null; return; }
+    var slide = el < 350 ? 1 - el / 350 : el > dur - 400 ? (el - (dur - 400)) / 400 : 0;
+    var w = 440, h = 86, x = W - w - 24, y = H - h - 46 + slide * (h + 60);
+    ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 16; ctx.shadowOffsetY = 4;
+    rr(x, y, w, h, 8, 'rgba(20,22,24,0.96)'); ctx.restore();
+    brassFrame(x, y, w, h, 8);
+    var mx = x + 46, my = y + h / 2;
+    ctx.beginPath(); ctx.arc(mx, my, 26, 0, Math.PI * 2); ctx.fillStyle = '#3a3123'; ctx.fill(); ctx.strokeStyle = PAL.brass; ctx.lineWidth = 2; ctx.stroke();
+    ctx.save(); ctx.translate(mx, my); ctx.rotate(Math.PI / 4); ctx.fillStyle = PAL.brassHi; ctx.fillRect(-11, -11, 22, 22); ctx.restore();
+    txt('COMMENDATION EARNED', x + 88, y + 22, 12, PAL.brass, 'left', true);
+    txt(toastCur.a.name.toUpperCase(), x + 88, y + 46, 20, PAL.bone, 'left', true, w - 104, true);
+    txt(toastCur.a.desc, x + 88, y + 68, 12, PAL.dim, 'left', false, w - 104);
+  }
+
+  // ------------------------------------------------------------------ actions
+  function setMsg(s, ok) { UI.msg = s; UI.msgOk = !!ok; }
+  function press(id) {
+    if (!id) return;
+    if (id === 'back') { close(); return; }
+    if (id.indexOf('sec:') === 0) { UI.screen = SECTIONS[+id.slice(4)]; UI.focus = 0; UI.scroll = 0; return; }
+    if (id.indexOf('tab:') === 0) { var ti = +id.slice(4); if (UI.screen === 'achievements') { UI.achCat = ti; UI.scroll = 0; } else if (UI.screen === 'stats') UI.statTab = ti; return; }
+    if (id.indexOf('st:') === 0) {
+      var p = id.split(':');
+      if (p[1] === 'reset') { UI.confirm = { title: 'RESTORE DEFAULTS', text: 'Reset every setting to its default value?', yes: 'Restore', act: function () { SETTING_DEFS.forEach(function (d) { setSetting(d.k, d.def); }); } }; UI.focus = 1; return; }
+      if (p[1] === 'resetstats') { UI.confirm = { title: 'RESET SERVICE RECORD', text: 'Erase all career statistics and commendations? Save slots are kept.', yes: 'Erase', act: function () { D = freshData(); saveData(); } }; UI.focus = 1; return; }
+      cycleSetting(p[2], p[1] === 'dec' ? -1 : 1); return;
+    }
+    if (id.indexOf('sv:') === 0) {
+      var q = id.slice(3), parts = q.split(':'), n = +parts[1], old;
+      if (q.indexOf('pick') === 0) { UI.slotSel = +q.slice(4); UI.exportText = ''; return; }
+      if (parts[0] === 'save') {
+        UI.slotSel = n; old = readSlot(n);
+        var doSave = function () { saveSlot(n); setMsg('Saved the current campaign to slot ' + n + '.', true); };
+        if (old) { UI.confirm = { title: 'OVERWRITE SLOT ' + n, text: 'Replace "' + old.name + '" with the current campaign progress?', yes: 'Overwrite', act: doSave }; UI.focus = 1; } else doSave();
+        return;
+      }
+      if (parts[0] === 'load') { UI.slotSel = n; var s = readSlot(n); if (!s) return; UI.confirm = { title: 'LOAD SLOT ' + n, text: 'Load "' + s.name + '"? The current campaign progress will be replaced by the saved one.', yes: 'Load', act: function () { loadSlot(n); setMsg('Loaded slot ' + n + '. Open the campaign to continue.', true); } }; UI.focus = 1; return; }
+      if (parts[0] === 'ren') { var s2 = readSlot(n); if (!s2) return; UI.slotSel = n; UI.edit = { mode: 'rename', slot: n, text: s2.name, title: 'RENAME SLOT ' + n }; UI.focus = 0; return; }
+      if (parts[0] === 'del') { var s3 = readSlot(n); if (!s3) return; UI.confirm = { title: 'DELETE SLOT ' + n, text: 'Delete "' + s3.name + '"? This cannot be undone. Export the slot first if you want a backup.', yes: 'Delete', act: function () { deleteSlot(n); setMsg('Deleted slot ' + n + '.', true); } }; UI.focus = 1; return; }
+      if (q === 'export') { UI.exportText = exportSlot(UI.slotSel); setMsg(UI.exportText ? 'Exported slot ' + UI.slotSel + '.' : 'Slot ' + UI.slotSel + ' is empty.', !!UI.exportText); return; }
+      if (q === 'import') { UI.edit = { mode: 'import', slot: UI.slotSel, text: '', title: 'IMPORT INTO SLOT ' + UI.slotSel }; UI.focus = 0; return; }
+      if (q === 'copy') { try { if (typeof navigator !== 'undefined' && navigator.clipboard && UI.exportText) { navigator.clipboard.writeText(UI.exportText).catch(function () {}); setMsg('Copied to the clipboard.', true); } else setMsg('Clipboard unavailable. Write the code down instead.', false); } catch (e) { setMsg('Clipboard unavailable.', false); } return; }
+    }
+    if (id.indexOf('cf:') === 0) { var C = UI.confirm; UI.confirm = null; UI.focus = 0; if (id === 'cf:yes' && C && C.act) C.act(); return; }
+    if (id.indexOf('ed:') === 0) { editAction(id.slice(3)); return; }
+  }
+  function editAction(k) {
+    var E = UI.edit; if (!E) return;
+    if (k === 'cancel') { UI.edit = null; UI.focus = 0; return; }
+    if (k === 'del') { E.text = E.text.slice(0, -1); return; }
+    if (k === 'ok') {
+      if (E.mode === 'rename') { if (renameSlot(E.slot, E.text)) { setMsg('Renamed slot ' + E.slot + '.', true); UI.edit = null; } else E.err = 'Enter a name.'; }
+      else { var r = importSlot(E.slot, E.text); if (r.ok) { setMsg('Imported ' + (r.kind === 'mission' ? 'mission code' : 'slot code') + ' into slot ' + E.slot + '.', true); UI.edit = null; } else E.err = r.error; }
+      UI.focus = 0; return;
+    }
+    if (k.indexOf('k:') === 0) { var ch = k.slice(2); addChar(ch === 'SP' ? ' ' : ch); }
+  }
+  function addChar(ch) { var E = UI.edit; if (!E) return; var max = E.mode === 'import' ? 4000 : 20; if (E.text.length < max) E.text += ch; E.err = ''; }
+
+  function moveFocusDir(dx, dy, fromPad) {
+    if (fromPad) UI.lastInput = 'pad'; else if (UI.lastInput === 'mouse') UI.lastInput = 'key';
+    var F = focusables(); if (!F.length) return;
+    if (UI.focus >= F.length) UI.focus = 0;
+    var cur = BTN[F[UI.focus]];
+    var cx = cur.x + cur.w / 2, cy = cur.y + cur.h / 2, best = -1, bs = 1e9;
+    F.forEach(function (bi, fi) {
+      if (bi === F[UI.focus]) return; var b = BTN[bi];
+      var bx = b.x + b.w / 2 - cx, by = b.y + b.h / 2 - cy; var along = bx * dx + by * dy; if (along <= 4) return;
+      var side = Math.abs(bx * dy) + Math.abs(by * dx); var s = along + side * 2.5; if (s < bs) { bs = s; best = fi; }
+    });
+    if (best >= 0) UI.focus = best;
+    else if (UI.screen === 'achievements' && dy && !UI.confirm && !UI.edit) UI.scroll = Math.max(0, UI.scroll + dy);
+  }
+  function focusedId() { var F = focusables(); if (!F.length) return null; if (UI.focus >= F.length) UI.focus = F.length - 1; if (UI.focus < 0) UI.focus = 0; return BTN[F[UI.focus]].id; }
+  function switchSection(dir) { if (UI.confirm || UI.edit) return; var i = SECTIONS.indexOf(UI.screen); UI.screen = SECTIONS[(i + dir + SECTIONS.length) % SECTIONS.length]; UI.focus = 0; UI.scroll = 0; }
+  function cycleTab(dir) {
+    if (UI.confirm || UI.edit) return;
+    if (UI.screen === 'achievements') { UI.achCat = (UI.achCat + dir + CATS.length) % CATS.length; UI.scroll = 0; }
+    else if (UI.screen === 'stats') UI.statTab = (UI.statTab + dir + 3) % 3;
+    else if (UI.screen === 'saves') { UI.slotSel = ((UI.slotSel - 1 + dir + 3) % 3) + 1; UI.exportText = ''; }
+  }
+  function backAction() { if (UI.edit) { UI.edit = null; UI.focus = 0; return; } if (UI.confirm) { UI.confirm = null; UI.focus = 0; return; } close(); }
+  function stop(e) { if (e.preventDefault) e.preventDefault(); if (e.stopImmediatePropagation) e.stopImmediatePropagation(); }
+
+  function onKeyDown(e) {
+    if (!UI.screen) return;
+    var k = e.key;
+    UI.lastInput = 'key';
+    if (UI.edit) {
+      var E = UI.edit;
+      if (k === 'Backspace') E.text = E.text.slice(0, -1);
+      else if (k === 'Enter') editAction('ok');
+      else if (k === 'Escape') editAction('cancel');
+      else if (k && k.length === 1 && !(e.ctrlKey || e.metaKey)) { var up = k.toUpperCase(); if (E.mode === 'rename' ? /[A-Z0-9 \-]/.test(up) : /[A-Z0-9\-_.:]/.test(up)) addChar(up); }
+      else if (k && k.indexOf('Arrow') === 0) moveFocusDir(k === 'ArrowLeft' ? -1 : k === 'ArrowRight' ? 1 : 0, k === 'ArrowUp' ? -1 : k === 'ArrowDown' ? 1 : 0);
+      stop(e); return;
+    }
+    if (k === 'ArrowUp' || k === 'w' || k === 'W') moveFocusDir(0, -1);
+    else if (k === 'ArrowDown' || k === 's' || k === 'S') moveFocusDir(0, 1);
+    else if (k === 'ArrowLeft' || k === 'a' || k === 'A') { var fid = focusedId(); if (UI.screen === 'settings' && !UI.confirm && fid && fid.indexOf('st:val:') === 0) cycleSetting(fid.slice(7), -1); else moveFocusDir(-1, 0); }
+    else if (k === 'ArrowRight' || k === 'd' || k === 'D') { var fid2 = focusedId(); if (UI.screen === 'settings' && !UI.confirm && fid2 && fid2.indexOf('st:val:') === 0) cycleSetting(fid2.slice(7), 1); else moveFocusDir(1, 0); }
+    else if (k === 'Enter' || k === ' ') { var f = focusedId(); if (!f) moveFocusDir(0, 1); else press(f); }
+    else if (k === 'Escape' || k === 'Backspace') backAction();
+    else if (k === 'q' || k === 'Q' || k === 'PageUp') switchSection(-1);
+    else if (k === 'e' || k === 'E' || k === 'PageDown') switchSection(1);
+    else if (k === 'Tab') cycleTab(e.shiftKey ? -1 : 1);
+    else if (k === '[') cycleTab(-1);
+    else if (k === ']') cycleTab(1);
+    stop(e);
+  }
+  function onPaste(e) {
+    if (!UI.screen || !UI.edit) return;
+    try { var t = (e.clipboardData || root.clipboardData).getData('text') || ''; t.toUpperCase().split('').forEach(function (c) { if (/[A-Z0-9\-_.:]/.test(c) || (c === ' ' && UI.edit.mode === 'rename')) addChar(c); }); } catch (er) {}
+    stop(e);
+  }
+  function toCanvas(e) { var r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) * W / (r.width || W), y: (e.clientY - r.top) * H / (r.height || H) }; }
+  function onPointerDown(e) {
+    if (!UI.screen) return;
+    var p = toCanvas(e); UI.mouse = p; UI.lastInput = 'mouse';
+    if (e.button === 2) backAction();
+    else for (var i = BTN.length - 1; i >= 0; i--) { var b = BTN[i]; if (b.w > 1 && p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) { if (b.enabled) { UI.focus = Math.max(0, focusables().indexOf(i)); press(b.id); } break; } }
+    stop(e);
+  }
+  function onPointerMove(e) { if (!UI.screen) return; UI.mouse = toCanvas(e); UI.lastInput = 'mouse'; if (e.stopImmediatePropagation) e.stopImmediatePropagation(); }
+  function onWheel(e) { if (UI.screen !== 'achievements') return; UI.scroll = Math.max(0, UI.scroll + (e.deltaY > 0 ? 1 : -1)); stop(e); }
+  function swallow(e) { if (UI.screen && e.stopImmediatePropagation) e.stopImmediatePropagation(); }
+
+  var padPrev = {}, padRep = {}, padRAF = null, lastPadT = 0, installed = false;
+  function pollPad(ts) {
+    padRAF = null;
+    var dt = lastPadT ? Math.min(0.1, (ts - lastPadT) / 1000) : 0.016; lastPadT = ts;
+    try {
+      var nav = typeof navigator !== 'undefined' ? navigator : null;
+      var pads = nav && nav.getGamepads ? (nav.getGamepads() || []) : [];
+      var gp = null; for (var i = 0; i < pads.length; i++) if (pads[i] && pads[i].connected) { gp = pads[i]; break; }
+      if (gp) {
+        var bt = function (n) { return !!(gp.buttons[n] && (gp.buttons[n].pressed || gp.buttons[n].value > 0.5)); };
+        var nowb = {}; for (var n = 0; n < 17; n++) nowb[n] = bt(n);
+        if (UI.screen) {
+          var ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
+          var dirs = { up: bt(12) || ay < -0.5, down: bt(13) || ay > 0.5, left: bt(14) || ax < -0.5, right: bt(15) || ax > 0.5 };
+          var any = false; for (var n2 = 0; n2 < 17; n2++) if (nowb[n2]) any = true; if (any || Math.abs(ax) > 0.5 || Math.abs(ay) > 0.5) UI.lastInput = 'pad';
+          var pressed = function (n) { return nowb[n] && !padPrev[n]; };
+          ['up', 'down', 'left', 'right'].forEach(function (d) {
+            var r = padRep[d] || { held: false, t: 0 };
+            var go = function () {
+              var dx = d === 'left' ? -1 : d === 'right' ? 1 : 0, dy = d === 'up' ? -1 : d === 'down' ? 1 : 0;
+              var fid = focusedId();
+              if (dx && UI.screen === 'settings' && !UI.confirm && !UI.edit && fid && fid.indexOf('st:val:') === 0) { UI.lastInput = 'pad'; cycleSetting(fid.slice(7), dx); }
+              else moveFocusDir(dx, dy, true);
+            };
+            if (dirs[d]) { if (!r.held) { r.held = true; r.t = 0.3; go(); } else { r.t -= dt; if (r.t <= 0) { r.t = 0.12; go(); } } } else r.held = false;
+            padRep[d] = r;
+          });
+          if (pressed(0)) { var f = focusedId(); if (f) press(f); }
+          if (pressed(1)) backAction();
+          if (!UI.edit && !UI.confirm) { if (pressed(4)) switchSection(-1); if (pressed(5)) switchSection(1); if (pressed(2)) cycleTab(-1); if (pressed(3)) cycleTab(1); }
+          else if (UI.edit && pressed(2)) editAction('del');
+        }
+        padPrev = nowb;
+      }
+    } catch (e) {}
+    schedulePad();
+  }
+  function schedulePad() { if (padRAF == null && typeof requestAnimationFrame === 'function' && installed) padRAF = requestAnimationFrame(pollPad); }
+
+  function installHooks() {
+    if (installed || typeof root === 'undefined' || typeof document === 'undefined') return;
+    installed = true;
+    if (typeof root.requestAnimationFrame === 'function') {
+      var orig = root.requestAnimationFrame.bind(root);
+      root.requestAnimationFrame = function (cb) { return orig(function (ts) { cb(ts); afterFrame(); }); };
+    }
+    if (root.addEventListener) {
+      root.addEventListener('keydown', onKeyDown, true);
+      root.addEventListener('keyup', swallow, true);
+      root.addEventListener('keypress', swallow, true);
+      root.addEventListener('paste', onPaste, true);
+    }
+    if (canvas && canvas.addEventListener) {
+      canvas.addEventListener('pointerdown', onPointerDown, true);
+      canvas.addEventListener('pointermove', onPointerMove, true);
+      canvas.addEventListener('wheel', onWheel, true, { passive: false });
+      canvas.addEventListener('contextmenu', swallow, true);
+    }
+    schedulePad();
+  }
+  function afterFrame() {
+    if (!ctx) return;
+    try { if (UI.screen) drawScreen(); drawToast(); } catch (e) { if (root.SKIRMISH_META_DEBUG && root.console) console.error(e); }
+  }
+  function findCanvas(c) {
+    if (c && c.getContext) return c;
+    try { return document.getElementById('game') || document.querySelector('canvas'); } catch (e) { return null; }
+  }
+  function open(name) { UI.screen = name; UI.focus = 0; UI.scroll = 0; UI.confirm = null; UI.edit = null; UI.msg = null; installHooks(); }
+  function close() { UI.screen = null; UI.confirm = null; UI.edit = null; fire('close', null); }
+
+  function register(c, opts) {
+    core = c || core; opts = opts || {};
+    var cv = findCanvas(opts.canvas || (c && c.canvas));
+    if (cv) { canvas = cv; try { ctx = canvas.getContext('2d'); W = canvas.width || W; H = canvas.height || H; } catch (e) {} }
+    loadSettings(); loadData();
+    installHooks();
+    if (core) {
+      core.openAchievements = function () { open('achievements'); };
+      core.openStats = function () { open('stats'); };
+      core.openSettings = function () { open('settings'); };
+      core.openSaves = function () { open('saves'); };
+      core.closeMeta = close;
+      core.meta = api;
+    }
+    return api;
+  }
+
+  var api = {
+    version: VERSION,
+    register: register,
+    emit: emit, on: on,
+    achievements: function () { return ACH.map(function (a) { return { id: a.id, name: a.name, desc: a.desc, cat: a.cat, unlocked: !!D.unlocked[a.id], unlockedAt: D.unlocked[a.id] || null, progress: progOf(a), goal: a.goal || null }; }); },
+    unlock: unlock,
+    stats: function () { var s = clone(D.stats); s.accuracy = s.attacks ? s.hits / s.attacks : 0; var f = favOperative(); s.favouriteOperative = f ? f.name : null; return s; },
+    resetStats: function () { D = freshData(); saveData(); M = null; toastQ = []; toastCur = null; },
+    toastQueue: function () { return (toastCur ? [toastCur.a.id] : []).concat(toastQ.map(function (a) { return a.id; })); },
+    getSetting: getSetting, setSetting: setSetting, onSettingChange: onSettingChange,
+    settingDefs: function () { return clone(SETTING_DEFS); },
+    prompt: prompt,
+    slots: { count: NSLOT, list: listSlots, save: saveSlot, load: loadSlot, rename: renameSlot, remove: deleteSlot, export: exportSlot, import: importSlot, read: function (n) { return clone(readSlot(n)); }, active: activeSlot, decodeMissionCode: decodeMissionCode, decodeSlotCode: decodeSlotCode },
+    open: open, close: close, isOpen: function () { return UI.screen; },
+    _ui: UI, _press: press, _draw: afterFrame, _toast: drawToast, _buttons: function () { return BTN.map(function (b) { return b.id; }); },
+    _btnRects: function () { return BTN.map(function (b) { return { id: b.id, x: b.x, y: b.y, w: b.w, h: b.h, enabled: b.enabled }; }); },
+    _key: onKeyDown, _pointer: onPointerDown, _pad: pollPad,
+    reload: function () { loadSettings(); loadData(); }
+  };
+  root.SkirmishMeta = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
 </script><script>
 /* =====================================================================
    PROJECT SKIRMISH  -  Star-Gate Showdown
@@ -3767,7 +4699,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.5.0';
+var VERSION = '0.6.0';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
@@ -3870,6 +4802,35 @@ var FACTIONS = {
           text: 'Drom can\'t be Slowed, and his charge bonus is +2 dice instead of +1.' } }
     ]
   }
+};
+
+// v0.6: third faction
+FACTIONS.cogSwarm = {
+  id: 'cogSwarm', name: 'Cog Swarm', short: 'Cog',
+  color: '#9aa5b1', color2: '#e8c36a', dark: '#3a4048',
+  style: 'Linked war automata: tough when they stay together, relentless, precise.',
+  mechanic: { name: 'Network', text: 'A Cog Swarm unit with another unit within 3 squares saves armor on 1 lower (better).' },
+  tactic: { id: 'rally', name: 'Overclock', cp: 1, text: 'The active unit gets +1 AP this activation.' },
+  operatives: [
+    { id: 'cs_leader', role: 'Leader', icon: 'star', name: 'Prime Axiom', hp: 10, move: 4, aim: 3, fight: 4, armor: 3,
+      ranged: { name: 'Arc Carbine', dice: 4, range: 9, best: 6, dmg: [3, 4] }, melee: { name: 'Shock Gauntlet', dice: 3, dmg: [3, 4] },
+      ability: { id: 'inspire', name: 'Command Uplink', ap: 1, target: 'friend', range: 4, text: 'A friendly unit within 4 squares gets +1 die on its next attack.' } },
+    { id: 'cs_heavy', role: 'Gunner', icon: 'square', name: 'Siege Frame Kastor', hp: 12, move: 3, aim: 4, fight: 4, armor: 3,
+      ranged: { name: 'Rotary Driver', dice: 6, range: 10, best: 6, dmg: [2, 4] }, melee: { name: 'Hydraulic Fist', dice: 3, dmg: [3, 4] },
+      ability: { id: 'suppress', name: 'Suppression Array', ap: 1, target: 'shoot', text: 'Shoot with 1 fewer die. If it hits, the target is Slowed (-2 move) on its next activation. Counts as your Shoot.' } },
+    { id: 'cs_marksman', role: 'Marksman', icon: 'scope', name: 'Longsight Ixen', hp: 8, move: 4, aim: 2, fight: 5, armor: 4,
+      ranged: { name: 'Rail Lance', dice: 4, range: 14, best: 12, dmg: [3, 5] }, melee: { name: 'Edge', dice: 2, dmg: [2, 3] },
+      ability: { id: 'steady', name: 'Targeting Lock', passive: true, text: 'If this unit has not moved this activation, its shots crit on 5 or 6.' } },
+    { id: 'cs_medic', role: 'Engineer', icon: 'plus', name: 'Repair Unit Sefa', hp: 8, move: 4, aim: 4, fight: 5, armor: 4,
+      ranged: { name: 'Rivet Pistol', dice: 3, range: 7, best: 4, dmg: [2, 3] }, melee: { name: 'Welding Arm', dice: 2, dmg: [2, 3] },
+      ability: { id: 'patch', name: 'Field Repair', ap: 1, target: 'adjFriend', uses: 2, heal: 4, text: 'Repair 4 HP on this unit or a unit next to it. 2 uses per match.' } },
+    { id: 'cs_scout', role: 'Scout', icon: 'chevron', name: 'Skitter Unit Rho', hp: 7, move: 5, aim: 3, fight: 4, armor: 5,
+      ranged: { name: 'Needle Gun', dice: 4, range: 7, best: 4, dmg: [2, 3] }, melee: { name: 'Blades', dice: 3, dmg: [2, 3] },
+      ability: { id: 'quickFeet', name: 'Servo Sprint', passive: true, text: 'Its first Dash each activation costs no AP. It deploys further forward.' } },
+    { id: 'cs_breaker', role: 'Breaker', icon: 'fist', name: 'Breacher Unit Tor', hp: 12, move: 4, aim: 5, fight: 3, armor: 3,
+      ranged: null, melee: { name: 'Piston Ram', dice: 5, dmg: [3, 5] },
+      ability: { id: 'unstoppable', name: 'Hydraulic Advance', passive: true, text: 'Can Fight after a Dash, gets +2 dice (instead of +1) when it charges, and Suppression cannot slow it.' } }
+  ]
 };
 
 // Missions. Points are board coordinates (a square spans x..x+1). Terminals are squares.
@@ -3993,7 +4954,7 @@ var TAU = Math.PI * 2;
 var destroyed = false;
 var speed = 1, clock = 0, sleepers = [];
 var matchToken = 0;
-function sleep(ms) { var tok = matchToken; return new Promise(function (r) { sleepers.push({ t: clock + ms, r: r, tok: tok }); }); }
+function sleep(ms) { ms = ms / (typeof ANIM === 'number' && ANIM > 0 ? ANIM : 1); var tok = matchToken; return new Promise(function (r) { sleepers.push({ t: clock + ms, r: r, tok: tok }); }); }
 var rngSeed = (opts.seed | 0) || ((Date.now() & 0x7fffffff) | 1);
 function rng() { rngSeed = (rngSeed + 0x6D2B79F5) | 0; var t = rngSeed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }
 function mrand() { return Math.random(); }
@@ -4003,7 +4964,7 @@ function cheb(ax, ay, bx, by) { return Math.max(Math.abs(ax - bx), Math.abs(ay -
 function shuffle(a, r) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor((r || rng)() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
 /* ---------- settings ---------- */
-var settings = { mute: false, music: true, planMode: true, realDice: false, realDiceAI: false, sfx: 'field', coopPad: true, tips: true, faction: 'lumenGuard', diff: 'normal', mission: 'capture', map: 'scrapyard' };
+var settings = { enemy: 'auto', mute: false, music: true, planMode: true, realDice: false, realDiceAI: false, sfx: 'field', coopPad: true, tips: true, faction: 'lumenGuard', diff: 'normal', mission: 'capture', map: 'scrapyard' };
 var SKEY = 'projectSkirmishSettings1';
 function loadSettings() { if (!useStorage) return; try { var s = JSON.parse(localStorage.getItem(SKEY) || 'null'); if (s) for (var k in s) if (k in settings) settings[k] = s[k]; } catch (e) {} }
 function saveSettings() { if (!useStorage) return; try { localStorage.setItem(SKEY, JSON.stringify(settings)); } catch (e) {} }
@@ -4014,6 +4975,7 @@ var AC = null;
 function audio() { if (settings.mute) return null; try { if (!AC) { var C = window.AudioContext || window.webkitAudioContext; if (!C) return null; AC = new C(); } if (AC.state === 'suspended') AC.resume(); return AC; } catch (e) { return null; } }
 function tone(f, dur, type, vol, slide, delay) {
   var a = audio(); if (!a || speed > 4) return;
+  vol = (vol || 0.05) * (MUSIC_CTX ? VOL.music : VOL.sfx); if (vol <= 0) return;
   try {
     var t = a.currentTime + (delay || 0); var o = a.createOscillator(), g = a.createGain();
     o.type = type || 'square'; o.frequency.setValueAtTime(f, t);
@@ -4024,6 +4986,7 @@ function tone(f, dur, type, vol, slide, delay) {
 }
 function noise(dur, vol, delay) {
   var a = audio(); if (!a || speed > 4) return;
+  vol = (vol || 0.05) * (MUSIC_CTX ? VOL.music : VOL.sfx); if (vol <= 0) return;
   try {
     var t = a.currentTime + (delay || 0); var n = Math.floor(a.sampleRate * dur); var b = a.createBuffer(1, n, a.sampleRate); var d = b.getChannelData(0);
     for (var i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n);
@@ -4056,8 +5019,8 @@ function startMusic() { if (settings.mute || settings.music === false || speed >
 function stopMusic() { music.on = false; if (music.timer) clearInterval(music.timer); music.timer = 0; }
 function musicTick() {
   var a = AC; if (!a || !music.on || settings.mute) { if (settings.mute) stopMusic(); return; }
-  var stepDur = 0.46;
-  while (music.next < a.currentTime + 0.5) {
+  var stepDur = 0.46; MUSIC_CTX = true;
+  try { while (music.next < a.currentTime + 0.5) {
     var s = music.step, t = music.next - a.currentTime, ch = CHORDS[Math.floor(s / 16) % CHORDS.length];
     if (s % 16 === 0) { tone(ch[0], stepDur * 15, 'sine', 0.05, 0, t); tone(ch[2], stepDur * 15, 'triangle', 0.012, 0, t); tone(ch[0] / 2, stepDur * 15, 'sine', 0.035, 0, t); }
     if (s % 4 === 0) tone(95, 0.28, 'sine', 0.05, 42, t);
@@ -4065,7 +5028,7 @@ function musicTick() {
     if (s % 2 === 1) noise(0.025, 0.006, t);
     if (s % 16 === 10 || s % 32 === 27) tone(ch[1] * 4, stepDur * 3, 'sine', 0.012, 0, t);
     music.step++; music.next += stepDur;
-  }
+  } } finally { MUSIC_CTX = false; }
 }
 
 /* ---------- match state ---------- */
@@ -4153,7 +5116,7 @@ function startMatch(cfg) {
   var variant = cfg.mission === 'random' ? pick(Object.keys(MISSIONS), mrand) : (MISSIONS[cfg.mission] ? cfg.mission : 'capture');
   var mission = MISSIONS[variant].base || variant;
   var mapDef = cfg.map === 'random' ? randomMapDef() : (MAPS.filter(function (m) { return m.id === cfg.map; })[0] || MAPS[0]);
-  var f0 = cfg.faction || 'lumenGuard', f1 = f0 === 'lumenGuard' ? 'rustclawClan' : 'lumenGuard';
+  var f0 = cfg.faction || 'lumenGuard', f1 = cfg.enemy && cfg.enemy !== 'auto' && cfg.enemy !== f0 && FACTIONS[cfg.enemy] ? cfg.enemy : (f0 === 'lumenGuard' ? 'rustclawClan' : 'lumenGuard');
   G = { cfg: cfg, diff: cfg.diff || 'normal', mission: mission, variant: variant, mapDef: mapDef, grid: buildGrid(mapDef, variant),
     sides: [
       { faction: f0, human: cfg.mode !== 'aivai', vp: 0, cp: 0, focusUsed: false, tacticUsed: false, label: cfg.mode === 'hotseat' ? 'Player 1' : cfg.mode === 'coop' ? 'Team P1+P2' : cfg.mode === 'aivai' ? 'Computer A' : 'You' },
@@ -4184,6 +5147,7 @@ function startMatch(cfg) {
   applyTutorial(); packSetup(); applyCampaignToUnits();
   S.screen = 'game'; S.pause = false; startMusic();
   addLog('Battle start! Mission: ' + M.name + '. ' + M.goal, '#ffd76a');
+  metaEmit('match_start', { mode: cfg.mode, faction: f0, enemyFaction: f1, diff: G.diff, mission: variant, map: mapDef.id, campaign: cfg.campaign ? (CAMP_IDX ? 'ember' : 'lantern') : null, realDice: !!settings.realDice, realDiceAI: !!settings.realDiceAI, tutorial: !!cfg.tutorial, humanSides: [0, 1].filter(function (s) { return G.sides[s].human; }) });
   addLog('Battlefield: ' + mapDef.name + '.', '#cfd8dc');
   runTurningPoint(matchToken);
 }
@@ -4253,6 +5217,7 @@ function selectableByPlayer(u) {
   return true;
 }
 function beginActivation(u) {
+  if (G.sides[u.side].human && !S.autopilot) metaEmit('operative_activated', { side: u.side, name: u.name, id: u.d.id, faction: G.sides[u.side].faction, human: true });
   G.active = u; G.sel = u; u.ap = RULES.ap; u.moved = false; u.used = {}; u.st.watch = false; u.st.guard = false;
   u.st.focus = false; u.st.loud = false; u.st.freeDash = !!(u.d.ability && u.d.ability.id === 'quickFeet');
   u.slowedNow = u.st.slowed > 0; u.st.slowed = 0;
@@ -4311,6 +5276,7 @@ function endGame(why) {
   else if (v0 !== v1) { w = v0 > v1 ? 0 : 1; reason = 'scored the most Victory Points!'; }
   else { var a0 = alive(0).length, a1 = alive(1).length; if (a0 !== a1) { w = a0 > a1 ? 0 : 1; reason = 'tied on VP but has more operatives standing!'; } else reason = 'Perfectly matched!'; }
   G.winner = w; G.winReason = reason; G.overT = clock;
+  metaEmit('match_end', { winner: w, vp: [v0, v1], alive: [alive(0).length, alive(1).length], reason: why === 'elim' ? 'elim' : why, unitsLost: w >= 0 ? G.units.filter(function (q) { return q.side === w && q.down; }).length : 0, realDice: !!settings.realDice, coopKillers: G.cfg.mode === 'coop' ? [1, 2].filter(function (o) { return G.units.some(function (q) { return q.side === 0 && q.owner === o && q.stats.kos > 0; }); }) : [] });
   addLog(w < 0 ? 'It\'s a draw! ' + reason : faction(w).name + ' wins: ' + reason, '#ffd76a');
   SFX.win(); stopMusic(); S.screen = 'game';
 }
@@ -4428,6 +5394,7 @@ function rangedParams(att, ax, ay, def, dx, dy, o) {
     var buddy = friendsOf(att).some(function (f) { return canSee(f.x, f.y, dx, dy); });
     if (buddy) { p.rerollMiss = true; why.push('Together: a friend sees the target, re-roll 1 miss.'); }
   }
+  if (G.sides[def.side].faction === 'cogSwarm' && friendsOf(def).some(function (f) { return cheb(f.x, f.y, dx, dy) <= 3; })) { p.armorNeed = Math.max(2, p.armorNeed - 1); why.push('Network: a linked unit is within 3 squares, armor saves 1 better.'); }
   if (chk.cover) why.push(chk.cover.why);
   if (p.cover === 'light') why.push('Light cover: crits become normal hits.');
   if (p.cover === 'heavy') why.push('Heavy cover: crits become hits, 1 hit removed, and 1 armor die blocks for free.');
@@ -4656,6 +5623,7 @@ async function resolveShot(att, def, o, tok) {
   o = o || {};
   var p = rangedParams(att, att.x, att.y, def, def.x, def.y, o);
   var r = await realRoll('shoot', p, att, def, tok); if (!alive2(tok)) return;
+  G.lastAttack = { kind: o.watch ? 'watch' : 'shoot', d: cheb(att.x, att.y, def.x, def.y) };
   att.stats.shots++;
   G.shotLine = { a: att, d: def, t: clock, cover: p.cover };
   SFX.shot();
@@ -4677,12 +5645,15 @@ async function resolveShot(att, def, o, tok) {
   if (r.scrapUsed) def.st.scrapUsed = true;
   if (o.suppress && hits > r.blocked && !(def.d.ability && def.d.ability.id === 'unstoppable')) { def.st.slowed = 1; floatText(def.x, def.y - 0.6, 'SLOWED', '#80deea'); addLog(def.name + ' is Slowed (-2 move next activation).', '#80deea'); }
   if (r.dmg) { SFX.hit(); applyDamage(def, r.dmg, att, r.hitsC > 0 && r.landC > 0); } else if (hits) SFX.block(); else SFX.bad();
+  metaEmit('attack', { attackerSide: att.side, attacker: att.name, attackerId: att.d.id, kind: o.watch ? 'watch' : o.suppress ? 'suppress' : 'shoot', hits: r.hitsN, crits: r.hitsC, damage: r.dmg, hit: r.dmg > 0, distance: cheb(att.x, att.y, def.x, def.y), attackerHuman: G.sides[att.side].human && !S.autopilot });
   if (!o.watch) spendAttackBuffs(att);
   await sleep(600);
 }
 async function resolveFight(att, def, tok) {
   var p = meleeParams(att, def);
   var r = await realRoll('fight', p, att, def, tok); if (!alive2(tok)) return;
+  G.lastAttack = { kind: 'fight', d: 1 };
+  metaEmit('attack', { attackerSide: att.side, attacker: att.name, attackerId: att.d.id, kind: 'fight', hits: r.landA, crits: 0, damage: r.dmg, hit: r.dmg > 0, distance: 1, attackerHuman: G.sides[att.side].human && !S.autopilot });
   G.tray = { kind: 'fight', title: att.name + ' fights ' + def.name, t: clock, rows: [
     { label: att.name + ' (' + p.need + '+)', col: faction(att.side).color, dice: r.att },
     { label: def.name + ' (' + p.dneed + '+)', col: faction(def.side).color, dice: r.def }], note: '' };
@@ -4714,6 +5685,7 @@ function applyDamage(u, dmg, src, crit) {
   if (u.hp <= 0) {
     u.hp = 0; u.down = true; u.downT = clock; u.ready = false; u.st.watch = false;
     if (G.pm) packEvent(u.vip ? 'vipDown' : 'down', u);
+    metaEmit('ko', { victimSide: u.side, killerSide: src ? src.side : -1, killer: src ? src.name : '', victim: u.name, kind: (G.lastAttack || {}).kind || 'shoot', watch: (G.lastAttack || {}).kind === 'watch', distance: (G.lastAttack || {}).d || 0, owner: src ? src.owner : undefined, killerHuman: !!(src && G.sides[src.side].human && !S.autopilot), victimHuman: G.sides[u.side].human && !S.autopilot });
     G.shake = { t: clock, mag: 9 };
     if (src) src.stats.kos++;
     G.puffs.push({ x: u.x, y: u.y, t: clock, col: faction(u.side).color });
@@ -4739,7 +5711,7 @@ async function perform(u, act, arg, tok) {
   else if (act === 'ability') {
     u.ap -= A.ap; if (A.uses) u.uses--; if (A.perRound) u.st.abilRound = G.tp; u.used.ability = true;
     if (A.id === 'inspire') { arg.st.inspired = 1; SFX.heal(); floatText(arg.x, arg.y - 0.5, 'INSPIRED +1 die', '#fff176'); addLog(u.name + ' inspires ' + arg.name + ': +1 die on its next attack.', '#fff176'); await sleep(450); }
-    else if (A.id === 'patch') { var h = Math.min(A.heal, arg.maxHp - arg.hp); arg.hp += h; SFX.heal(); floatText(arg.x, arg.y - 0.5, '+' + h, '#69f0ae', true); addLog(u.name + ' patches up ' + (arg === u ? 'themself' : arg.name) + ' for ' + h + ' HP.', '#69f0ae'); await sleep(450); }
+    else if (A.id === 'patch') { var h = Math.min(A.heal, arg.maxHp - arg.hp); arg.hp += h; metaEmit('heal', { side: u.side, healer: u.name, target: arg.name, amount: h, human: G.sides[u.side].human }); SFX.heal(); floatText(arg.x, arg.y - 0.5, '+' + h, '#69f0ae', true); addLog(u.name + ' patches up ' + (arg === u ? 'themself' : arg.name) + ' for ' + h + ' HP.', '#69f0ae'); await sleep(450); }
     else if (A.id === 'suppress') { u.used.shoot = true; await resolveShot(u, arg, { suppress: true }, tok); }
     else if (A.id === 'barricade') { G.grid[arg.y][arg.x] = 'c'; SFX.build(); G.puffs.push({ x: arg.x, y: arg.y, t: clock, col: '#bcaaa4', small: true }); addLog(u.name + ' builds a scrap wall (light cover).', '#d7ccc8'); await sleep(450); }
     else if (A.id === 'shout') { var n = 0; friendsOf(u).concat([u]).forEach(function (f) { if (cheb(f.x, f.y, u.x, u.y) <= A.range) { f.st.shout = true; n++; floatText(f.x, f.y - 0.5, '+1 MOVE', '#ffcc80'); } }); SFX.turn(); addLog(u.name + ' shouts! ' + n + ' Rustclaws get +1 move this Turning Point.', '#ffcc80'); await sleep(450); }
@@ -4748,8 +5720,8 @@ async function perform(u, act, arg, tok) {
     u.ap--; u.used.interact = true;
     var o = arg || interactOptions(u)[0];
     if (G.pm && o.kind !== 'door') packInteract(u, o);
-    else if (o.kind === 'terminal') { o.t.owner = u.side; SFX.score(); var MV = MISSIONS[G.variant]; if (MV.firstVP && !o.t.first[u.side]) { o.t.first[u.side] = true; G.sides[u.side].vp += MV.firstVP; floatText(o.x, o.y - 1, '+' + MV.firstVP + ' VP', '#9be27a', true); addLog('Uplink hacked first time: +' + MV.firstVP + ' VP.', '#9be27a'); } floatText(o.x, o.y - 0.5, 'TERMINAL!', faction(u.side).color, true); addLog(u.name + ' switches a terminal to ' + faction(u.side).short + ' color.', faction(u.side).color); }
-    else if (o.kind === 'artifact') { G.artifact.carrier = u; u.carrying = true; G.artifact.x = u.x + 0.5; G.artifact.y = u.y + 0.5; SFX.score(); floatText(u.x, u.y - 0.5, 'GOT THE STAR CORE!', '#e1bee7', true); addLog(u.name + ' grabs the Star Core! (-1 move while carrying)', '#e1bee7'); }
+    else if (o.kind === 'terminal') { metaEmit('objective_captured', { side: u.side, kind: 'terminal', human: G.sides[u.side].human }); o.t.owner = u.side; SFX.score(); var MV = MISSIONS[G.variant]; if (MV.firstVP && !o.t.first[u.side]) { o.t.first[u.side] = true; G.sides[u.side].vp += MV.firstVP; floatText(o.x, o.y - 1, '+' + MV.firstVP + ' VP', '#9be27a', true); addLog('Uplink hacked first time: +' + MV.firstVP + ' VP.', '#9be27a'); } floatText(o.x, o.y - 0.5, 'TERMINAL!', faction(u.side).color, true); addLog(u.name + ' switches a terminal to ' + faction(u.side).short + ' color.', faction(u.side).color); }
+    else if (o.kind === 'artifact') { metaEmit('artifact_recovered', { side: u.side, human: G.sides[u.side].human }); G.artifact.carrier = u; u.carrying = true; G.artifact.x = u.x + 0.5; G.artifact.y = u.y + 0.5; SFX.score(); floatText(u.x, u.y - 0.5, 'GOT THE STAR CORE!', '#e1bee7', true); addLog(u.name + ' grabs the Star Core! (-1 move while carrying)', '#e1bee7'); }
     else if (o.kind === 'door') { G.grid[o.y][o.x] = o.open ? 'D' : 'd'; SFX.build(); addLog(u.name + (o.open ? ' closes' : ' opens') + ' a door.', '#b0bec5'); }
     await sleep(400);
   }
@@ -5021,7 +5993,7 @@ function drawTable() {
 }
 function drawBoard() {
   ctx.save();
-  if (G.shake && clock - G.shake.t < 300) { var m = G.shake.mag * (1 - (clock - G.shake.t) / 300); ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m); }
+  if (SHAKE_ON && G.shake && clock - G.shake.t < 300) { var m = G.shake.mag * (1 - (clock - G.shake.t) / 300); ctx.translate((Math.random() - 0.5) * m, (Math.random() - 0.5) * m); }
   ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.6)'; ctx.shadowBlur = 24; ctx.shadowOffsetY = 10; rr(BX - 10, BY - 10, GW * TS + 20, GH * TS + 20, 12, '#5b4a3a'); ctx.restore();
   rr(BX - 4, BY - 4, GW * TS + 8, GH * TS + 8, 6, '#2c2f30');
   for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) {
@@ -5055,7 +6027,7 @@ function drawBoard() {
 function drawDownMarker(u) {
   var c = centerPx(u.x, u.y), x = c[0], y = c[1], f = Math.min(1, (clock - u.downT) / 600);
   var A2d = art2();
-  if (A2d) { ctx.save(); ctx.filter = 'grayscale(1) brightness(0.65)'; A2d.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, spriteRole(u.d), { downed: true, teamRing: false, facing: u.side === 0 ? 0 : Math.PI }); ctx.filter = 'none'; ctx.restore(); }
+  if (A2d) { ctx.save(); ctx.filter = 'grayscale(1) brightness(0.65)'; A2d.drawOperative(ctx, x, y + 9, 15, artFaction(u.side), spriteRole(u.d), { downed: true, teamRing: false, facing: u.side === 0 ? 0 : Math.PI }); ctx.filter = 'none'; ctx.restore(); }
   else {
   ctx.save(); ell(x + 2, y + 10, 18, 7, 'rgba(0,0,0,0.4)'); ell(x, y + 8, 17, 7, '#3a3a3a');
   ctx.translate(x, y + 2); ctx.rotate(f * 1.2); rr(-9, -10, 18, 20, 6, '#5e5e5e', 'rgba(0,0,0,0.5)', 1.5); circ(0, -13, 6, '#777'); ctx.restore();
@@ -5105,7 +6077,8 @@ function drawUnit(u) {
   if (A2u && !u.down) {
     var face = u.side === 0 ? 0 : Math.PI; var ne = null, nd = 99; enemiesOf(u).forEach(function (e) { var dd = cheb(e.x, e.y, u.x, u.y); if (dd < nd) { nd = dd; ne = e; } }); if (ne) face = ne.x < u.x ? Math.PI : 0;
     if (clock - u.flash < 200) ctx.filter = 'brightness(1.8)';
-    A2u.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, spriteRole(u.d), { facing: face, teamRing: (G.cfg.mode === 'coop' && u.side === 0 && G.sides[0].human) ? (u.owner === 1 ? '#7fd8ff' : '#ff9ad8') : false, done: spent, time: clock });
+    if (G.sides[u.side].faction === 'cogSwarm') ctx.filter = (ctx.filter && ctx.filter !== 'none' ? ctx.filter + ' ' : '') + 'grayscale(0.85) sepia(0.35) contrast(1.1)';
+    A2u.drawOperative(ctx, x, y + 9, 15, artFaction(u.side), spriteRole(u.d), { facing: face, teamRing: (G.cfg.mode === 'coop' && u.side === 0 && G.sides[0].human) ? (u.owner === 1 ? '#7fd8ff' : '#ff9ad8') : false, done: spent, time: clock });
     ctx.filter = 'none';
     ctx.restore();
   } else {
@@ -5492,13 +6465,18 @@ function drawTitle() {
   button('m:tutorial', bx, by + gap * 4, tw3, 40, 'TUTORIAL', { col: '#3a3123', size: 14 });
   button('m:help', bx + tw3 + 8, by + gap * 4, tw3, 40, 'RULES', { col: '#2a2e31', size: 14 });
   button('m:controls', bx + 2 * (tw3 + 8), by + gap * 4, tw3, 40, 'CONTROLS', { col: '#2a2e31', size: 14 });
-  button('m:codex', bx, by + gap * 4 + 48, bw / 2 - 4, 32, 'CODEX', { col: '#2a2e31', size: 13 });
-  button('m:mute', bx + bw / 2 + 4, by + gap * 4 + 48, bw / 2 - 4, 32, settings.mute ? 'Sound: OFF' : 'Sound: ON', { col: '#2a2e31', size: 13 });
+  var t3 = (bw - 16) / 3, yy4 = by + gap * 4 + 48;
+  button('m:codex', bx, yy4, t3, 32, 'CODEX', { col: '#2a2e31', size: 13 });
+  button('m:rules', bx + t3 + 8, yy4, t3, 32, 'RULES EDITOR', { col: '#2a2e31', size: 12 });
+  var q4 = (bw - 24) / 4, yy5 = yy4 + 40;
+  [['m:ach', 'MEDALS'], ['m:stats', 'STATS'], ['m:saves', 'SAVES'], ['m:settings', 'SETTINGS']].forEach(function (b, i) { button(b[0], bx + i * (q4 + 8), yy5, q4, 30, b[1], { col: '#2a2e31', size: 12 }); });
+  button('m:mute', bx + 2 * (t3 + 8), yy4, t3, 32, settings.mute ? 'Sound: OFF' : 'Sound: ON', { col: '#2a2e31', size: 13 });
   text('v' + VERSION, W - 16, H - 16, 14, PAL.brass, 'right', true);
   text(S.padConnected ? 'Controller connected' : 'Mouse, touch, keyboard or Xbox controller', 16, H - 16, 12, PAL.dim, 'left');
 }
 var SETUP_ROWS = [
-  { k: 'faction', name: 'Your kill team', vals: ['lumenGuard', 'rustclawClan'], lab: function (v) { return FACTIONS[v].name; } },
+  { k: 'faction', name: 'Your kill team', vals: ['lumenGuard', 'rustclawClan', 'cogSwarm'], lab: function (v) { return FACTIONS[v].name; } },
+  { k: 'enemy', name: 'Enemy kill team', vals: ['auto', 'lumenGuard', 'rustclawClan', 'cogSwarm'], lab: function (v) { return v === 'auto' ? 'Automatic' : FACTIONS[v].name; } },
   { k: 'diff', name: 'AI difficulty', vals: ['easy', 'normal', 'hard'], lab: function (v) { return v.charAt(0).toUpperCase() + v.slice(1); } },
   { k: 'mission', name: 'Mission', vals: function () { return Object.keys(MISSIONS).concat(['random']); }, lab: function (v) { return v === 'random' ? 'Random' : MISSIONS[v].name; } },
   { k: 'map', name: 'Kill zone', vals: function () { return MAPS.map(function (m) { return m.id; }).concat(['random']); }, lab: function (v) { return v === 'random' ? 'Random (generated)' : MAPS.filter(function (m) { return m.id === v; })[0].name; } },
@@ -5509,7 +6487,7 @@ var SETUP_ROWS = [
   { k: 'sfx', name: 'Sound effects', vals: ['field', 'pack'], lab: function (v) { return v === 'pack' ? 'Classic pack' : 'Field (default)'; } },
   { k: 'coopPad', name: 'Co-op controls', only: 'coop', vals: [true, false], lab: function (v) { return v ? 'P1 mouse/keys, P2 controller' : 'Shared, take turns'; } }
 ];
-function cycleSetting(row, dir) { var R = SETUP_ROWS[row], V = typeof R.vals === 'function' ? R.vals() : R.vals, i = V.indexOf(settings[R.k]); if (i < 0) i = 0; settings[R.k] = V[(i + dir + V.length) % V.length]; saveSettings(); SFX.click(); }
+function cycleSetting(row, dir) { var R = SETUP_ROWS[row], V = typeof R.vals === 'function' ? R.vals() : R.vals, i = V.indexOf(settings[R.k]); if (i < 0) i = 0; settings[R.k] = V[(i + dir + V.length) % V.length]; if (R.k === 'realDice' || R.k === 'realDiceAI' || R.k === 'planMode') metaSet(R.k, !!settings[R.k]); saveSettings(); SFX.click(); }
 function drawSetup() {
   menuBg();
   var md = S.setupMode;
@@ -5574,9 +6552,10 @@ function drawPause() {
   panel(W / 2 - 200, 60, 400, 730);
   ttext('PAUSED', W / 2, 100, 30, PAL.bone, 'center', 4);
   var labels = [['p:resume', 'Resume'], ['p:rules', 'Rules'], ['p:controls', 'Controls'], ['p:restart', 'Restart match'], ['p:menu', 'Main menu'], ['p:mute', settings.mute ? 'Sound: OFF' : 'Sound: ON'], ['p:music', settings.music ? 'Music: ON' : 'Music: OFF']];
+  labels.push(['p:settings', 'Settings'], ['p:rulesed', 'Rules editor']);
   labels.push(['p:plan', 'Plan mode: ' + (settings.planMode !== false ? 'ON' : 'OFF')]);
   labels.push(['p:realdice', 'Real dice: ' + (settings.realDice ? 'ON' : 'OFF')], ['p:realai', 'AI dice: ' + (settings.realDiceAI ? 'I roll them' : 'auto-roll')]);
-  labels.forEach(function (l, i) { button(l[0], W / 2 - 150, 128 + i * 50, 300, 42, l[1], { col: i === 0 ? '#3a3123' : '#2f3438' }); });
+  labels.forEach(function (l, i) { button(l[0], W / 2 - 150, 122 + i * 44, 300, 38, l[1], { col: i === 0 ? '#3a3123' : '#2f3438' }); });
 }
 function drawVictory() {
   ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
@@ -5634,7 +6613,7 @@ function CUR() { return CAMPAIGNS[CAMP_IDX] || CAMPAIGN; }
 function ckey() { return CAMP_IDX === 0 ? CKEY0 : CKEY0 + '_' + (CUR().id || 'c' + CAMP_IDX); }
 function pickCampaign(i) { CAMP_IDX = Math.max(0, Math.min(CAMPAIGNS.length - 1, i)); camp = null; loadCampaign(); }
 var camp = null; // { faction, idx, ops:[{xp, perks:[], hurt}], won:[] }
-function newCampaign(f) { camp = { faction: f, idx: 0, ops: FACTIONS[f].operatives.map(function () { return { xp: 0, perks: [], hurt: false }; }) }; saveCampaign(); }
+function newCampaign(f) { metaEmit('campaign_start', { campaign: CAMP_IDX ? 'ember' : 'lantern', faction: f }); camp = { faction: f, idx: 0, ops: FACTIONS[f].operatives.map(function () { return { xp: 0, perks: [], hurt: false }; }) }; saveCampaign(); }
 function saveCampaign() { if (!useStorage) return; try { if (camp) localStorage.setItem(ckey(), JSON.stringify(camp)); else localStorage.removeItem(ckey()); } catch (e) {} }
 function loadCampaign() { if (!useStorage) return; try { var c = JSON.parse(localStorage.getItem(ckey()) || 'null'); if (c && c.ops) camp = c; } catch (e) {} }
 loadCampaign();
@@ -5699,6 +6678,10 @@ function campaignResults() {
 }
 function applyCampaignResults(res) {
   res.gains.forEach(function (g) { var o = camp.ops[g.i]; o.xp = Math.min(31, o.xp + g.xp); o.hurt = g.down; var L = opLevel(o); if (L > g.before && o.perks.length < 3) res.levelUps.push(g.i); });
+  camp.losses = (camp.losses || 0) + (res.won ? 0 : 1);
+  var doneAll = res.won && camp.idx + 1 >= CUR().missions.length;
+  metaEmit('campaign_mission_done', { campaign: CAMP_IDX ? 'ember' : 'lantern', index: camp.idx, won: res.won, total: CUR().missions.length, faction: camp.faction, runLosses: camp.losses, campaignComplete: doneAll });
+  if (doneAll) metaEmit('campaign_complete', { campaign: CAMP_IDX ? 'ember' : 'lantern', index: camp.idx, won: true, total: CUR().missions.length, faction: camp.faction, runLosses: camp.losses, campaignComplete: true });
   if (res.won) camp.idx++;
   saveCampaign();
   S.perkQueue = res.levelUps.slice(); S.perkChoices = null;
@@ -6053,7 +7036,7 @@ var TUT = [
 ];
 function tutTick() {
   if (!G || !G.tut || G.over) return;
-  var s = TUT[G.tut.step]; if (s && s.done() && G.tut.step < TUT.length - 1) { G.tut.step++; G.tut.t = clock; SFX.score(); }
+  var s = TUT[G.tut.step]; if (s && s.done() && G.tut.step < TUT.length - 1) { G.tut.step++; G.tut.t = clock; SFX.score(); if (G.tut.step === TUT.length - 1) metaEmit('tutorial_complete', {}); }
 }
 function drawTutorial() {
   if (!G.tut || G.tut.hidden || G.over) return;
@@ -6133,6 +7116,7 @@ function diceAskDone(auto) {
   if (auto) { A.vals = []; for (var i = 0; i < A.T.count; i++) A.vals.push(d6()); }
   if (A.vals.length < A.T.count) { whyMsg('Enter all ' + A.T.count + ' dice first, or press Auto-roll.'); return; }
   G.diceAsk = null; S.focusId = null; SFX.click();
+  metaEmit('real_dice_roll', { side: A.u ? A.u.side : 0, vals: A.vals.slice(), auto: !!auto, kind: A.T.id });
   A.resolve({ vals: A.vals.slice(), auto: !!auto });
 }
 function diceKey(v) {
@@ -6233,7 +7217,7 @@ function planActive() { return !!(G && G.plan && G.plan.steps.length && G.active
 async function planExecute() {
   if (!planActive()) return;
   var P = G.plan, u = P.u, tok = matchToken; planRestore(u, P.snap); G.plan = null; G.preview = null; G.amode = 'auto';
-  G.planRunning = true;
+  G.planRunning = true; metaEmit('plan_executed', { steps: P.steps.length, unit: u.name });
   try {
     for (var i = 0; i < P.steps.length; i++) {
       var s = P.steps[i], hp0 = u.hp;
@@ -6280,6 +7264,99 @@ function drawPlan() {
   button('plan:undo', x + 10, y + h - 28, 80, 22, 'Undo', { nav: false, size: 11, col: '#2f3438', tip: 'Backspace / B' });
   button('plan:clear', x + 96, y + h - 28, 80, 22, 'Clear', { nav: false, size: 11, col: '#2f3438', tip: 'Esc / Y' });
   button('plan:go', x + 182, y + h - 28, 136, 22, 'EXECUTE', { nav: false, size: 12, col: '#4a3a20', tip: 'Enter / Start' });
+}
+
+/* ---------- v0.6: meta pack bridge (window.SkirmishMeta) ---------- */
+var VOL = { sfx: 1, music: 1 }, MUSIC_CTX = false, ANIM = 1, SHAKE_ON = true, COLORBLIND = false;
+var ANIM_MUL = { slow: 0.6, normal: 1, fast: 2, instant: 8 };
+function SM() { return typeof window !== 'undefined' && window.SkirmishMeta ? window.SkirmishMeta : null; }
+function metaEmit(name, data) { var M = SM(); if (!M || !M.emit) return; try { M.emit(name, data || {}); } catch (e) {} }
+function metaSet(k, v) { var M = SM(); if (M && M.setSetting) { try { if (M.getSetting(k) !== v) M.setSetting(k, v); } catch (e) {} } }
+var CB_ORIG = null;
+function applyColorblind(on) {
+  if (!CB_ORIG) { CB_ORIG = {}; Object.keys(FACTIONS).forEach(function (k) { CB_ORIG[k] = FACTIONS[k].color; }); }
+  var CB = { lumenGuard: '#4d8fe0', rustclawClan: '#e8962e', cogSwarm: '#d9d9d9' };
+  Object.keys(FACTIONS).forEach(function (k) { FACTIONS[k].color = on ? (CB[k] || CB_ORIG[k]) : CB_ORIG[k]; });
+  COLORBLIND = on;
+}
+function metaApply(k, v) {
+  var mv = function (x) { return Math.max(0, Math.min(100, +x || 0)) / 100; };
+  if (k === 'masterVolume' || k === 'sfxVolume' || k === 'musicVolume') {
+    var M = SM(); var g = function (q, d) { var r = M.getSetting(q); return r === undefined ? d : r; };
+    var m = mv(g('masterVolume', 80)) / 0.8; VOL.sfx = m * mv(g('sfxVolume', 80)) / 0.8; VOL.music = m * mv(g('musicVolume', 60)) / 0.6;
+  }
+  else if (k === 'animSpeed') ANIM = ANIM_MUL[v] || 1;
+  else if (k === 'screenShake') SHAKE_ON = v !== false;
+  else if (k === 'colorblind') applyColorblind(!!v);
+  else if (k === 'realDice' || k === 'realDiceAI' || k === 'planMode') { if (settings[k] !== !!v) { settings[k] = !!v; saveSettings(); } }
+}
+function metaHook() {
+  if (S.metaHooked) return; var M = SM(); if (!M || !M.getSetting) return;
+  S.metaHooked = true;
+  try {
+    ['masterVolume', 'animSpeed', 'screenShake', 'colorblind'].forEach(function (k) { metaApply(k, M.getSetting(k)); });
+    // core settings that the player already chose win once at first sync; afterwards they stay in step both ways
+    ['realDice', 'realDiceAI', 'planMode'].forEach(function (k) { var v = M.getSetting(k); if (v === undefined) M.setSetting(k, settings[k] !== false && settings[k] !== undefined ? !!settings[k] : false); else metaApply(k, v); });
+    if (M.onSettingChange) M.onSettingChange(function (k, v) { metaApply(k, v); });
+  } catch (e) {}
+}
+function metaOpen(which) { var M = SM(); if (M && M.open) { try { M.open(which); } catch (e) {} } else whyMsgSafe('Settings pack not loaded.'); }
+function whyMsgSafe(s) { if (G) whyMsg(s); }
+function artFaction(side) { var f = G.sides[side].faction; return f === 'cogSwarm' ? 'rustclawClan' : f; }
+
+/* ---------- v0.6: rules editor ---------- */
+var RULES_STD = JSON.parse(JSON.stringify(RULES));
+var RKEY = 'projectSkirmishRules1';
+var RULE_ROWS = [
+  ['rounds', 'Turning Points per match', 3, 6, 1], ['ap', 'Action points per activation', 1, 4, 1], ['armorDice', 'Armor dice', 1, 5, 1],
+  ['dash', 'Dash distance', 1, 4, 1], ['chargeBonusDice', 'Charge bonus dice', 0, 3, 1], ['injuredAim', 'Injured: aim penalty', 0, 2, 1],
+  ['injuredMove', 'Injured: move penalty', 0, 2, 1], ['watchDicePenalty', 'Watch shots: fewer dice', 0, 2, 1], ['longRangeAim', 'Long range: aim penalty', 0, 2, 1],
+  ['highGroundAim', 'High ground: aim bonus', 0, 2, 1], ['controlRange', 'Objective control range', 1, 3, 0.2], ['cpStart', 'Command Points at start', 0, 4, 1],
+  ['cpPerRound', 'Command Points per Turning Point', 0, 3, 1], ['cpCap', 'Command Point cap', 1, 6, 1], ['cover.heavy.removeHits', 'Heavy cover: hits removed', 0, 2, 1],
+  ['cover.heavy.autoBlock', 'Heavy cover: free armor saves', 0, 2, 1]
+];
+var RULE_PRESETS = {
+  standard: { name: 'Standard', set: {} },
+  brutal: { name: 'Brutal', set: { armorDice: 2, 'cover.heavy.autoBlock': 0, cpStart: 3 } },
+  longwar: { name: 'Long War', set: { rounds: 6, cpCap: 6, cpPerRound: 1 } },
+  tactical: { name: 'Tactical', set: { ap: 3, longRangeAim: 2, watchDicePenalty: 0, dash: 3 } }
+};
+function rget(path) { return path.split('.').reduce(function (o, k) { return o[k]; }, RULES); }
+function rset(path, v) { var ks = path.split('.'), o = RULES; for (var i = 0; i < ks.length - 1; i++) o = o[ks[i]]; o[ks[ks.length - 1]] = Math.round(v * 10) / 10; }
+function saveRules() { if (!useStorage) return; try { localStorage.setItem(RKEY, JSON.stringify(RULES)); } catch (e) {} }
+function loadRules() { if (!useStorage) return; try { var r = JSON.parse(localStorage.getItem(RKEY) || 'null'); if (r) RULE_ROWS.forEach(function (R) { var v = R[0].split('.').reduce(function (o, k) { return o == null ? o : o[k]; }, r); if (typeof v === 'number') rset(R[0], v); }); } catch (e) {} }
+loadRules();
+function resetRules() { RULE_ROWS.forEach(function (R) { rset(R[0], R[0].split('.').reduce(function (o, k) { return o[k]; }, RULES_STD)); }); }
+function applyPreset(id) { resetRules(); var P = RULE_PRESETS[id]; Object.keys(P.set).forEach(function (k) { rset(k, P.set[k]); }); saveRules(); S.rulesPreset = id; }
+function rulesChanged() { return RULE_ROWS.filter(function (R) { return rget(R[0]) !== R[0].split('.').reduce(function (o, k) { return o[k]; }, RULES_STD); }).length; }
+function drawRulesEditor() {
+  menuBg();
+  ttext('RULES EDITOR', W / 2, 56, 34, PAL.bone, 'center', 5);
+  text('Changes apply at once, also in a match in progress. ' + (useStorage ? 'Saved on this computer.' : 'Not saved on this Page.') + ' Changed: ' + rulesChanged() + ' of ' + RULE_ROWS.length + '.', W / 2, 90, 13, PAL.dim, 'center');
+  RULE_ROWS.forEach(function (R, i) {
+    var col = i < 8 ? 0 : 1, row = i % 8, x = 90 + col * 560, y = 120 + row * 58, v = rget(R[0]), std = R[0].split('.').reduce(function (o, k) { return o[k]; }, RULES_STD);
+    rr(x, y, 520, 48, 6, 'rgba(0,0,0,0.35)', v !== std ? PAL.brass : PAL.line, 1);
+    text(R[1], x + 14, y + 17, 14, PAL.bone, 'left', true); text('Standard: ' + std, x + 14, y + 36, 11, PAL.dim);
+    button('re:-:' + i, x + 330, y + 8, 44, 32, '-', { col: '#2f3438', size: 20, enabled: v > R[2] });
+    text(String(v), x + 412, y + 24, 20, v !== std ? PAL.brass : PAL.bone, 'center', true);
+    button('re:+:' + i, x + 450, y + 8, 44, 32, '+', { col: '#2f3438', size: 20, enabled: v < R[3] });
+  });
+  text('PRESETS', 90, 600, 12, PAL.brass, 'left', true);
+  Object.keys(RULE_PRESETS).forEach(function (k, i) { button('re:p:' + k, 90 + i * 190, 612, 180, 40, RULE_PRESETS[k].name, { col: S.rulesPreset === k ? '#4a3a20' : '#2f3438' }); });
+  button('re:reset', 90 + 4 * 190, 612, 180, 40, 'Reset all', { col: '#4a2a22' });
+  button('re:back', W / 2 - 120, 690, 240, 42, 'Back', { col: '#2a2e31' });
+}
+function rulesButton(id) {
+  if (id === 'm:rules' || id === 'p:rulesed') { S.prevScreen = id === 'p:rulesed' ? 'game' : 'title'; S.screen = 'rulesed'; S.pause = false; S.focusId = null; return true; }
+  if (id === 're:back') { S.screen = S.prevScreen || 'title'; if (S.screen === 'game') S.pause = true; S.focusId = null; return true; }
+  if (id === 're:reset') { resetRules(); saveRules(); S.rulesPreset = 'standard'; return true; }
+  if (id.indexOf('re:p:') === 0) { applyPreset(id.slice(5)); return true; }
+  if (id.indexOf('re:') === 0) { var p = id.split(':'), R = RULE_ROWS[+p[2]], v = rget(R[0]) + (p[1] === '+' ? R[4] : -R[4]); rset(R[0], Math.max(R[2], Math.min(R[3], v))); saveRules(); S.rulesPreset = null; return true; }
+  if (id === 'm:ach' || id === 'p:ach') { metaOpen('achievements'); return true; }
+  if (id === 'm:stats') { metaOpen('stats'); return true; }
+  if (id === 'm:saves') { metaOpen('saves'); return true; }
+  if (id === 'm:settings' || id === 'p:settings') { metaOpen('settings'); return true; }
+  return false;
 }
 
 /* ---------- player input ---------- */
@@ -6385,11 +7462,12 @@ function onButton(b) {
   if (!b.enabled) { if (b.why) whyMsg(b.why); return; }
   SFX.click();
   if (diceButton(id)) return;
+  if (rulesButton(id)) return;
   if (campaignButton(id)) return;
   if (id === 'plan:undo') { planUndo(); return; }
   if (id === 'plan:clear') { planClear(); return; }
   if (id === 'plan:go') { planExecute(); return; }
-  if (id === 'p:plan') { settings.planMode = settings.planMode === false; saveSettings(); return; }
+  if (id === 'p:plan') { settings.planMode = settings.planMode === false; saveSettings(); metaSet('planMode', settings.planMode); return; }
   if (id === 'why') { G.whyOpen = !G.whyOpen; return; }
   if (id === 'whyclose') { G.whyOpen = false; return; }
   if (id === 'tut:next') { if (G.tut) { G.tut.step = Math.min(TUT.length - 1, G.tut.step + 1); } return; }
@@ -6420,8 +7498,8 @@ function onButton(b) {
   if (id === 'btnMenu') { S.pause = true; return; }
   if (id === 'btnMute') { settings.mute = !settings.mute; saveSettings(); if (settings.mute) stopMusic(); else if (G && !G.over && S.screen === 'game') startMusic(); return; }
   if (id === 'p:resume') { S.pause = false; return; }
-  if (id === 'p:realdice') { settings.realDice = !settings.realDice; saveSettings(); return; }
-  if (id === 'p:realai') { settings.realDiceAI = !settings.realDiceAI; saveSettings(); return; }
+  if (id === 'p:realdice') { settings.realDice = !settings.realDice; saveSettings(); metaSet('realDice', settings.realDice); return; }
+  if (id === 'p:realai') { settings.realDiceAI = !settings.realDiceAI; saveSettings(); metaSet('realDiceAI', settings.realDiceAI); return; }
   if (id === 'p:rules') { S.prevScreen = 'game'; S.screen = 'help'; S.pause = false; return; }
   if (id === 'p:controls') { S.prevScreen = 'game'; S.screen = 'controls'; S.pause = false; return; }
   if (id === 'p:restart') { S.pause = false; startMatch(G.cfg); return; }
@@ -6432,7 +7510,7 @@ function onButton(b) {
 }
 function startFromSettings() {
   var m = S.setupMode;
-  startMatch({ mode: m, split: m === 'coop' && settings.coopPad, faction: settings.faction, diff: settings.diff, mission: settings.mission, map: settings.map });
+  startMatch({ mode: m, enemy: settings.enemy, split: m === 'coop' && settings.coopPad, faction: settings.faction, diff: settings.diff, mission: settings.mission, map: settings.map });
   if (settings.tips && m !== 'aivai') banner('DEPLOYMENT COMPLETE', MISSIONS[G.variant].goal, PAL.brass, 1500);
 }
 function navButtons() { return BTNS.filter(function (b) { return b.nav && b.w > 0 && b.enabled !== undefined; }); }
@@ -6494,6 +7572,7 @@ function onKey(e) {
 function menuBack() {
   if (S.pause) { S.pause = false; return; }
   if (S.screen === 'setup' || S.screen === 'campaign' || S.screen === 'codex') S.screen = 'title';
+  else if (S.screen === 'rulesed') { S.screen = S.prevScreen || 'title'; if (S.screen === 'game') S.pause = true; }
   else if (S.screen === 'code') S.screen = 'campaign';
   else if (S.screen === 'perks') return;
   else if (S.screen === 'help' || S.screen === 'controls') { S.screen = S.prevScreen || 'title'; if (S.screen === 'game') S.pause = true; }
@@ -6562,6 +7641,7 @@ function frame(ts) {
   var dt = lastT ? Math.min(0.1, (ts - lastT) / 1000) : 0.016; lastT = ts;
   clock += dt * 1000 * speed;
   if (sleepers.length) { var due = sleepers.filter(function (s) { return s.t <= clock; }); if (due.length) { sleepers = sleepers.filter(function (s) { return s.t > clock; }); due.forEach(function (s) { if (s.tok === matchToken) s.r(); }); } }
+  metaHook();
   try { pollPad(dt); } catch (e) {}
   tutTick();
   if (S.autopilot && G && G.phase === 'pick' && !G.over) { G.phase = 'ai'; (async function (tok, side) { await aiTakeActivation(side, tok); if (alive2(tok)) finishActivation(tok); })(matchToken, G.turn); }
@@ -6570,6 +7650,7 @@ function frame(ts) {
   else if (S.screen === 'setup') drawSetup();
   else if (S.screen === 'campaign') drawCampaign();
   else if (S.screen === 'codex') drawCodex();
+  else if (S.screen === 'rulesed') drawRulesEditor();
   else if (S.screen === 'perks') drawPerks();
   else if (S.screen === 'code') drawCodeEntry();
   else if (S.screen === 'help') drawHelp();
@@ -6609,4 +7690,4 @@ return {
   decodeCampaign: function (s) { return decodeCampaign(s); }
 };
 }
-var game = ProjectSkirmish(document.getElementById('game'), { keyTarget: window }); window.__game = game; document.getElementById('game').focus();</script></body></html>
+var game = ProjectSkirmish(document.getElementById('game'), { keyTarget: window }); if (window.SkirmishMeta) SkirmishMeta.register(game); window.__game = game; document.getElementById('game').focus();</script></body></html>
