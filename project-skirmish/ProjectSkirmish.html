@@ -1529,9 +1529,9 @@ var PROFILES = {
   easy:   { id: 'easy', noise: 2.6, sloppy: 0.25, risk: 0.35, lookahead: false, watch: false, cp: 0, peek: false, flank: false,
             order: 'random', randomPick: 0.45, objW: 0.7, offenseW: 0.12, worthByThreat: false, focusFire: false, watchAware: false, coord: false },
   normal: { id: 'normal', noise: 0.5, sloppy: 0.03, risk: 0.85, lookahead: false, watch: true, cp: 1, peek: true, flank: true,
-            order: 'basic', randomPick: 0, objW: 1.6, offenseW: 0.3, worthByThreat: true, focusFire: true, watchAware: true, coord: false },
+            order: 'basic', randomPick: 0, objW: 1.6, coverW: 1.5, offenseW: 0.3, worthByThreat: true, focusFire: true, watchAware: true, coord: false },
   hard:   { id: 'hard', noise: 0, sloppy: 0, risk: 0.75, lookahead: true, watch: true, cp: 2, peek: true, flank: true,
-            order: 'full', randomPick: 0, objW: 2.4, offenseW: 0.35, worthByThreat: true, focusFire: true, watchAware: true, coord: true }
+            order: 'full', randomPick: 0, objW: 2.4, coverW: 2.5, offenseW: 0.35, worthByThreat: true, focusFire: true, watchAware: true, coord: true }
 };
 var VPW = 6;              // value of 1 Victory Point, in "HP of damage" units
 var TIME_BUDGET = 40;     // ms soft cap per decision (whole decision, all operatives)
@@ -1908,7 +1908,7 @@ function posValue(S, ctx, u, x, y, order, extra) {
   v -= prof.risk * danger;
   info.threat = th.dmg; info.seenBy = th.seenBy; info.cover = th.worstCover;
   // 2) explicit cover bonus vs every enemy that can see the spot
-  if (th.seenBy) v += [-0.4, 0.3, 0.6][Math.min(2, th.worstCover)] * Math.min(3, th.seenBy) * 0.5;
+  if (th.seenBy) v += [-0.4, 0.3, 0.6][Math.min(2, th.worstCover)] * Math.min(3, th.seenBy) * 0.5 * (prof.coverW || 1);
   else v += 0.4;
   // 3) high ground
   if (T(S, x, y) === 'h') { v += (u.d.ranged && u.d.ranged.range >= 12) ? 1.2 : 0.3; info.high = true; }
@@ -2356,6 +2356,1410 @@ root.SkirmishAI = {
   _internal: { rangedDist: rangedDist, rangedStats: rangedStats, meleeDist: meleeDist, meleeStats: meleeStats, rangedP: rangedP, meleeP: meleeP, coverFrom: coverFrom, canSee: canSee, prep: prep }
 };
 })(typeof window !== 'undefined' ? window : globalThis);
+/* Project Skirmish - audio pack. WebAudio only, no files, no network.
+ * Exposes window.SkirmishAudio.
+ *
+ * Browsers only allow sound after a user gesture (click / key / tap).
+ * Call SkirmishAudio.unlock() from the first click or key handler (it is also
+ * called automatically on the first pointerdown/keydown if autoUnlock is on).
+ *
+ * API:
+ *   unlock()                         create/resume the AudioContext
+ *   play(name, opts?)                play a sound effect; returns true if played
+ *   sfx names: dice, shot, laser, melee, down, capture, victory, defeat, click, overwatch
+ *              (extras: step, select, error, round)
+ *   startMusic() / stopMusic()       procedural looping battle music
+ *   setMusicVolume(0..1), setSfxVolume(0..1), setVolume(0..1)  master volume
+ *   setMuted(bool), toggleMute() -> bool, isMuted()
+ *   isMusicPlaying(), isUnlocked()
+ *   saveSettings()/loadSettings()    uses localStorage if available (optional)
+ */
+(function (root) {
+  'use strict';
+
+  var ctx = null, master = null, sfxBus = null, musicBus = null, noiseBuf = null;
+  var settings = { master: 0.8, sfx: 0.9, music: 0.45, muted: false };
+  var music = { playing: false, timer: null, nextTime: 0, step: 0, intensity: 1 };
+
+  function AC() { return root.AudioContext || root.webkitAudioContext; }
+
+  function unlock() {
+    try {
+      if (!ctx) {
+        var C = AC(); if (!C) return false;
+        ctx = new C();
+        master = ctx.createGain(); master.connect(ctx.destination);
+        sfxBus = ctx.createGain(); sfxBus.connect(master);
+        musicBus = ctx.createGain(); musicBus.connect(master);
+        // gentle limiter so stacked sounds never clip harshly
+        var comp = ctx.createDynamicsCompressor();
+        master.disconnect(); master.connect(comp); comp.connect(ctx.destination);
+        applyVolumes();
+        noiseBuf = makeNoise(1.0);
+      }
+      if (ctx.state === 'suspended' && ctx.resume) ctx.resume();
+      return true;
+    } catch (e) { return false; }
+  }
+  function ready() { return !!ctx && ctx.state !== 'closed'; }
+
+  function applyVolumes() {
+    if (!ctx) return;
+    var m = settings.muted ? 0 : settings.master;
+    master.gain.setTargetAtTime(m, ctx.currentTime, 0.02);
+    sfxBus.gain.setTargetAtTime(settings.sfx, ctx.currentTime, 0.02);
+    musicBus.gain.setTargetAtTime(settings.music, ctx.currentTime, 0.02);
+  }
+
+  function makeNoise(seconds) {
+    var len = Math.floor(ctx.sampleRate * seconds);
+    var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    var d = buf.getChannelData(0);
+    for (var i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+    return buf;
+  }
+
+  // ---- tiny synth helpers ----
+  function env(g, t, a, d, peak, sustain) {
+    g.gain.cancelScheduledValues(t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(Math.max(peak, 0.0002), t + a);
+    g.gain.exponentialRampToValueAtTime(Math.max(sustain || 0.0001, 0.0001), t + a + d);
+  }
+  function tone(o) {
+    // o: {type, f0, f1, t, dur, vol, attack, dest, detune}
+    var osc = ctx.createOscillator(), g = ctx.createGain();
+    osc.type = o.type || 'sine';
+    var t = o.t || ctx.currentTime;
+    osc.frequency.setValueAtTime(o.f0, t);
+    if (o.f1 && o.f1 !== o.f0) osc.frequency.exponentialRampToValueAtTime(Math.max(o.f1, 1), t + o.dur);
+    if (o.detune) osc.detune.value = o.detune;
+    env(g, t, o.attack || 0.005, o.dur, o.vol == null ? 0.3 : o.vol);
+    osc.connect(g); g.connect(o.dest || sfxBus);
+    osc.start(t); osc.stop(t + (o.attack || 0.005) + o.dur + 0.05);
+    return osc;
+  }
+  function noise(o) {
+    // o: {t, dur, vol, filter, f0, f1, q, attack, dest}
+    var src = ctx.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+    var t = o.t || ctx.currentTime;
+    var f = ctx.createBiquadFilter(); f.type = o.filter || 'bandpass'; f.Q.value = o.q || 1;
+    f.frequency.setValueAtTime(o.f0 || 1000, t);
+    if (o.f1) f.frequency.exponentialRampToValueAtTime(Math.max(o.f1, 10), t + o.dur);
+    var g = ctx.createGain();
+    env(g, t, o.attack || 0.003, o.dur, o.vol == null ? 0.3 : o.vol);
+    src.connect(f); f.connect(g); g.connect(o.dest || sfxBus);
+    src.start(t); src.stop(t + (o.attack || 0.003) + o.dur + 0.05);
+  }
+  function vary(f, amt) { return f * (1 + (Math.random() * 2 - 1) * (amt || 0.04)); }
+
+  // ---- sound effects ----
+  var SFX = {
+    dice: function (t) { // rattling dice: a few short wooden clacks
+      var n = 5 + Math.floor(Math.random() * 3);
+      for (var i = 0; i < n; i++) {
+        var tt = t + i * (0.05 + Math.random() * 0.05) + (i > 2 ? i * 0.02 : 0);
+        noise({ t: tt, dur: 0.035, vol: 0.35 - i * 0.03, filter: 'bandpass', f0: vary(2200, 0.3), q: 3 });
+        tone({ t: tt, type: 'triangle', f0: vary(420, 0.2), f1: 200, dur: 0.04, vol: 0.18 });
+      }
+    },
+    shot: function (t) { // punchy cartoon blaster pop
+      noise({ t: t, dur: 0.12, vol: 0.5, filter: 'lowpass', f0: 3500, f1: 300 });
+      tone({ t: t, type: 'square', f0: vary(320, 0.08), f1: 70, dur: 0.14, vol: 0.28 });
+      tone({ t: t + 0.01, type: 'triangle', f0: 140, f1: 50, dur: 0.18, vol: 0.3 });
+    },
+    laser: function (t) { // pew! descending zap
+      tone({ t: t, type: 'sawtooth', f0: vary(1800, 0.05), f1: 220, dur: 0.22, vol: 0.22 });
+      tone({ t: t, type: 'sine', f0: vary(2400, 0.05), f1: 400, dur: 0.18, vol: 0.18 });
+      noise({ t: t, dur: 0.08, vol: 0.12, filter: 'highpass', f0: 3000 });
+    },
+    melee: function (t) { // bonk / clang, kid-friendly
+      tone({ t: t, type: 'triangle', f0: vary(520, 0.1), f1: 160, dur: 0.12, vol: 0.4 });
+      tone({ t: t, type: 'square', f0: vary(1300, 0.1), f1: 900, dur: 0.06, vol: 0.1 });
+      noise({ t: t, dur: 0.07, vol: 0.3, filter: 'bandpass', f0: 1800, q: 2 });
+    },
+    down: function (t) { // power-down: falling warble + sparkle poof (no gore)
+      tone({ t: t, type: 'sawtooth', f0: 600, f1: 90, dur: 0.55, vol: 0.18 });
+      tone({ t: t + 0.05, type: 'sine', f0: 300, f1: 60, dur: 0.5, vol: 0.2 });
+      for (var i = 0; i < 4; i++) tone({ t: t + 0.35 + i * 0.05, type: 'sine', f0: 1200 + i * 350, f1: 1800 + i * 350, dur: 0.12, vol: 0.08 });
+      noise({ t: t + 0.3, dur: 0.25, vol: 0.15, filter: 'highpass', f0: 2500 });
+    },
+    capture: function (t) { // bright rising chime
+      [523.25, 659.25, 783.99, 1046.5].forEach(function (f, i) {
+        tone({ t: t + i * 0.08, type: 'triangle', f0: f, dur: 0.25, vol: 0.25 });
+        tone({ t: t + i * 0.08, type: 'sine', f0: f * 2, dur: 0.18, vol: 0.08 });
+      });
+    },
+    victory: function (t) { // happy fanfare
+      var seq = [[523.25, 0], [659.25, 0.14], [783.99, 0.28], [1046.5, 0.42], [783.99, 0.62], [1046.5, 0.76]];
+      seq.forEach(function (n, i) {
+        var dur = i === seq.length - 1 ? 0.7 : 0.18;
+        tone({ t: t + n[1], type: 'square', f0: n[0], dur: dur, vol: 0.14 });
+        tone({ t: t + n[1], type: 'triangle', f0: n[0] / 2, dur: dur, vol: 0.18 });
+        tone({ t: t + n[1], type: 'sawtooth', f0: n[0] * 1.5, dur: dur, vol: 0.05 });
+      });
+      [261.63, 329.63, 392.0].forEach(function (f) { tone({ t: t + 0.76, type: 'triangle', f0: f, dur: 0.8, vol: 0.12 }); });
+    },
+    defeat: function (t) { // gentle "aww" trombone-ish, not scary
+      var seq = [[392.0, 0], [349.23, 0.3], [329.63, 0.6], [261.63, 0.9]];
+      seq.forEach(function (n, i) {
+        var dur = i === seq.length - 1 ? 0.8 : 0.3;
+        tone({ t: t + n[1], type: 'triangle', f0: n[0], f1: n[0] * 0.98, dur: dur, vol: 0.25 });
+        tone({ t: t + n[1], type: 'sine', f0: n[0] / 2, dur: dur, vol: 0.15 });
+      });
+    },
+    click: function (t) {
+      tone({ t: t, type: 'sine', f0: 900, f1: 600, dur: 0.05, vol: 0.22 });
+    },
+    overwatch: function (t) { // alert: two quick beeps then a zap
+      tone({ t: t, type: 'square', f0: 1200, dur: 0.07, vol: 0.14 });
+      tone({ t: t + 0.1, type: 'square', f0: 1500, dur: 0.07, vol: 0.14 });
+      tone({ t: t + 0.2, type: 'sawtooth', f0: 1600, f1: 300, dur: 0.18, vol: 0.18 });
+    },
+    // extras
+    select: function (t) { tone({ t: t, type: 'triangle', f0: 660, f1: 880, dur: 0.08, vol: 0.2 }); },
+    step: function (t) { noise({ t: t, dur: 0.05, vol: 0.15, filter: 'lowpass', f0: vary(700, 0.2) }); },
+    error: function (t) { tone({ t: t, type: 'square', f0: 220, dur: 0.12, vol: 0.12 }); },
+    round: function (t) { tone({ t: t, type: 'triangle', f0: 440, dur: 0.15, vol: 0.2 }); tone({ t: t + 0.15, type: 'triangle', f0: 660, dur: 0.3, vol: 0.2 }); }
+  };
+
+  function play(name, opts) {
+    if (!ready()) { if (!unlock()) return false; }
+    var fn = SFX[name];
+    if (!fn) return false;
+    try {
+      if (ctx.state === 'suspended') return false; // not unlocked yet: stay silent, no error
+      var t = ctx.currentTime + ((opts && opts.delay) || 0) + 0.01;
+      fn(t);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // ---- procedural music ----
+  // 16-step pattern in A minor, bouncy chiptune adventure feel. Lookahead scheduler.
+  var BPM = 132, STEPS = 16;
+  var NOTE = { A1: 55, C2: 65.41, D2: 73.42, E2: 82.41, F2: 87.31, G2: 98, A2: 110,
+               A3: 220, C4: 261.63, D4: 293.66, E4: 329.63, F4: 349.23, G4: 392, A4: 440, B4: 493.88, C5: 523.25, D5: 587.33, E5: 659.25, G5: 783.99, A5: 880 };
+  var BASS = ['A1', 'A1', 'A2', 'A1', 'C2', 'C2', 'G2', 'E2', 'F2', 'F2', 'F2', 'C2', 'G2', 'G2', 'E2', 'E2'];
+  var LEAD = [
+    ['A4', null, 'C5', 'E5', null, 'D5', 'C5', null, 'A4', 'C5', null, 'E5', 'G5', null, 'E5', 'D5'],
+    ['F4', null, 'A4', 'C5', null, 'A4', 'G4', null, 'E4', null, 'G4', 'B4', 'D5', 'B4', 'G4', null]
+  ];
+  var ARP = ['A3', 'E4', 'A4', 'E4'];
+
+  function scheduleStep(step, t) {
+    var bar = Math.floor(step / STEPS) % 2, s = step % STEPS;
+    var stepDur = 60 / BPM / 2; // eighth notes
+    // bass
+    var b = BASS[s];
+    if (b && s % 2 === 0) tone({ t: t, type: 'triangle', f0: NOTE[b], dur: stepDur * 1.6, vol: 0.35, dest: musicBus });
+    // lead melody
+    var l = LEAD[bar][s];
+    if (l) {
+      tone({ t: t, type: 'square', f0: NOTE[l], dur: stepDur * 0.9, vol: 0.09, dest: musicBus });
+      tone({ t: t, type: 'sine', f0: NOTE[l] * 2, dur: stepDur * 0.5, vol: 0.03, dest: musicBus });
+    }
+    // soft arpeggio pad
+    if (s % 2 === 1) tone({ t: t, type: 'sine', f0: NOTE[ARP[(s >> 1) % 4]] * 2, dur: stepDur * 0.8, vol: 0.04, dest: musicBus });
+    // drums: kick on 0,4,8,12 ; snare-ish noise on 4,12 ; hats on offbeats
+    if (s % 4 === 0) tone({ t: t, type: 'sine', f0: 140, f1: 45, dur: 0.18, vol: 0.5, dest: musicBus });
+    if (s % 8 === 4) noise({ t: t, dur: 0.12, vol: 0.18, filter: 'bandpass', f0: 1800, q: 0.8, dest: musicBus });
+    if (s % 2 === 1) noise({ t: t, dur: 0.03, vol: 0.06, filter: 'highpass', f0: 6000, dest: musicBus });
+  }
+
+  function scheduler() {
+    if (!music.playing || !ready()) return;
+    var stepDur = 60 / BPM / 2;
+    while (music.nextTime < ctx.currentTime + 0.25) {
+      scheduleStep(music.step, music.nextTime);
+      music.nextTime += stepDur;
+      music.step++;
+    }
+  }
+  function startMusic() {
+    if (!unlock()) return false;
+    if (music.playing) return true;
+    music.playing = true;
+    music.step = 0;
+    music.nextTime = ctx.currentTime + 0.1;
+    music.timer = setInterval(scheduler, 60);
+    scheduler();
+    return true;
+  }
+  function stopMusic() {
+    music.playing = false;
+    if (music.timer) { clearInterval(music.timer); music.timer = null; }
+  }
+
+  function clamp01(v) { v = +v; return isNaN(v) ? 0 : Math.max(0, Math.min(1, v)); }
+
+  var api = {
+    version: '0.1.0-pack',
+    unlock: unlock,
+    play: play,
+    names: Object.keys(SFX),
+    startMusic: startMusic,
+    stopMusic: stopMusic,
+    isMusicPlaying: function () { return music.playing; },
+    isUnlocked: function () { return ready() && ctx.state === 'running'; },
+    setVolume: function (v) { settings.master = clamp01(v); applyVolumes(); return settings.master; },
+    setSfxVolume: function (v) { settings.sfx = clamp01(v); applyVolumes(); return settings.sfx; },
+    setMusicVolume: function (v) { settings.music = clamp01(v); applyVolumes(); return settings.music; },
+    setMuted: function (b) { settings.muted = !!b; applyVolumes(); return settings.muted; },
+    toggleMute: function () { settings.muted = !settings.muted; applyVolumes(); return settings.muted; },
+    isMuted: function () { return settings.muted; },
+    getSettings: function () { return { master: settings.master, sfx: settings.sfx, music: settings.music, muted: settings.muted }; },
+    saveSettings: function () { try { root.localStorage.setItem('skirmishAudio', JSON.stringify(api.getSettings())); } catch (e) {} },
+    loadSettings: function () {
+      try {
+        var s = JSON.parse(root.localStorage.getItem('skirmishAudio') || 'null');
+        if (s) { settings.master = clamp01(s.master); settings.sfx = clamp01(s.sfx); settings.music = clamp01(s.music); settings.muted = !!s.muted; applyVolumes(); }
+      } catch (e) {}
+    },
+    autoUnlock: function () {
+      if (!root.addEventListener) return;
+      var h = function () { unlock(); root.removeEventListener('pointerdown', h); root.removeEventListener('keydown', h); root.removeEventListener('touchstart', h); };
+      root.addEventListener('pointerdown', h); root.addEventListener('keydown', h); root.addEventListener('touchstart', h);
+    }
+  };
+  root.SkirmishAudio = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+/* Project Skirmish - missions pack (content + reference scoring, no dependencies)
+ * Exposes: window.SkirmishMissions (browser) and module.exports (node, for tests).
+ *
+ * Each mission is plain data plus the name of a scoring rule. The reference
+ * implementation SkirmishMissions.scoreRound(missionId, state) shows exactly how
+ * each rule scores, so the core builder can copy it or call it directly.
+ *
+ * STATE (what the engine passes in), all positions are grid cells {x, y}:
+ * {
+ *   round: 1..rounds,                 // the round that just finished
+ *   rounds: 4,                        // total rounds
+ *   width: 16, height: 12,
+ *   units: [ { id, team: 1|2, x, y, down: false, role: 'leader'|..., isVip: false, isPrisoner: false } ],
+ *   objectives: [ { id, x, y } ],     // the 'o' tiles of the map (index 0..n-1)
+ *   deploy: { 1: [{x,y}...], 2: [{x,y}...] },
+ *   mission: { ... }                  // mission memory object (create with createMissionState); mutated by the scorer
+ * }
+ * Distances are Chebyshev (king moves): max(|dx|,|dy|). "Near" = within 1 cell.
+ * Downed units ('down: true') never count for control.
+ */
+(function (root) {
+  'use strict';
+
+  function dist(a, b) { return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)); }
+  function alive(units, team) { return units.filter(function (u) { return !u.down && (team === undefined || u.team === team); }); }
+  function near(units, pos, r, team) {
+    return alive(units, team).filter(function (u) { return dist(u, pos) <= r; });
+  }
+  /** Who controls a spot: the team with more standing units within r cells; 0 = nobody / tie. */
+  function controller(units, pos, r) {
+    var a = near(units, pos, r, 1).length, b = near(units, pos, r, 2).length;
+    if (a > b) return 1;
+    if (b > a) return 2;
+    return 0;
+  }
+  function other(team) { return team === 1 ? 2 : 1; }
+  function inDeploy(state, team, pos) {
+    var z = (state.deploy && state.deploy[team]) || [];
+    return z.some(function (c) { return c.x === pos.x && c.y === pos.y; });
+  }
+  function centreOf(state) { return { x: Math.floor((state.width || 16) / 2), y: Math.floor((state.height || 12) / 2) }; }
+
+  var MISSIONS = [
+    {
+      id: 'hold-objectives', name: 'Hold the Beacons', icon: 'flag', rounds: 4, symmetric: true,
+      description: 'Stand next to the glowing beacons to hold them. Every beacon your team holds at the end of a round earns a point!',
+      howToWin: 'Hold more beacons than the other team when the battle ends.',
+      setup: { useMapObjectives: true, controlRadius: 1 },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'A beacon is controlled by the team with more standing operatives within 1 cell of it.',
+          'If both teams have the same number (or none), nobody controls it.',
+          'Each controlled beacon = 1 VP at the end of every round.'
+        ],
+        maxVpHint: '4 beacons x 4 rounds = up to 16 VP'
+      },
+      aiHints: { seek: 'objectives', aggression: 0.5 }
+    },
+    {
+      id: 'capture-flag', name: 'Capture the Flag', icon: 'banner', rounds: 4, symmetric: true,
+      description: 'Each team has a flag in its home zone. Sneak over, grab the enemy flag and carry it all the way home!',
+      howToWin: 'Bring the enemy flag back to your home zone while your own flag is still there.',
+      setup: { flags: 'one per team, placed in the middle of each deploy zone', carryAction: 'Grab (1 AP) when next to the flag', controlRadius: 1 },
+      scoring: {
+        when: 'onEvent+endOfRound',
+        rules: [
+          'Grab (1 AP) next to the enemy flag to pick it up. The carrier moves normally.',
+          'If the carrier is downed, the flag drops on that cell. Anyone can pick up a dropped flag.',
+          'Touching your own dropped flag (or standing next to it and using Grab) returns it home.',
+          'Capture: carrier stands in its own deploy zone while its own flag is at home = 3 VP, then the enemy flag returns home.',
+          'Small bonus: +1 VP at the end of a round if you are carrying the enemy flag (encourages bold plays).'
+        ],
+        earlyEnd: 'A team that captures twice wins right away.'
+      },
+      aiHints: { seek: 'enemyFlag', aggression: 0.6 }
+    },
+    {
+      id: 'escort-vip', name: 'Escort the VIP', icon: 'star', rounds: 5, symmetric: false,
+      description: 'Team 1 must walk the slow VIP robot safely across the board. Team 2 tries to stop it. Then swap sides!',
+      howToWin: 'Escort: get the VIP into the far zone. Stoppers: keep the VIP away or power it down.',
+      setup: { attacker: 1, defender: 2, vip: { hp: 10, move: 3, start: 'middle of team 1 deploy zone', note: 'VIP is moved by team 1 like a unit but cannot shoot' }, exit: 'team 2 deploy zone', controlRadius: 1 },
+      scoring: {
+        when: 'endOfRound+endOfGame',
+        rules: [
+          'Escort team: +1 VP at the end of each round the VIP is still standing.',
+          'Escort team: +4 VP when the VIP ends its move inside the exit zone (then the mission ends).',
+          'Stoppers: +2 VP if the VIP is powered down.',
+          'Stoppers: +1 VP at the end of the game for each full 4 columns the VIP is away from the exit.',
+          'Play twice, swapping sides, and add the scores for a fair match.'
+        ]
+      },
+      aiHints: { seek: 'vip', aggression: 0.7 }
+    },
+    {
+      id: 'sabotage', name: 'Sabotage!', icon: 'bomb', rounds: 4, symmetric: true,
+      description: 'Plant fizzy spark-charges on the enemy machines. Charges go BOOM with sparkles at the end of the round!',
+      howToWin: 'Plant more charges than the other team, and defuse theirs.',
+      setup: { targets: 'objectives on the enemy half of the board (x >= width/2 for team 1, x < width/2 for team 2); centre objectives are neutral and count for both', plantAction: 'Use (1 AP) while on or next to the target', controlRadius: 1 },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'Use (1 AP) on or next to an enemy-half target to plant a charge. One charge per target.',
+          'The other team can defuse: Use (1 AP) next to a target with your charge on it, if none of your operatives are within 1 cell.',
+          'At the end of the round, each charge still planted = 2 VP for the team that planted it, then all charges are cleared.',
+          'Bonus: +1 VP at the end of the game to a team that planted on every enemy target at least once.'
+        ]
+      },
+      aiHints: { seek: 'enemyObjectives', aggression: 0.5 }
+    },
+    {
+      id: 'king-of-the-hill', name: 'King of the Hill', icon: 'crown', rounds: 4, symmetric: true,
+      description: 'One big hill in the middle! Whoever has the most friends standing on the hill at the end of a round is the King.',
+      howToWin: 'Be the King more often than the other team. Holding it many rounds in a row earns bonus points!',
+      setup: { hill: 'centre of the board, radius 2 cells', hillRadius: 2, controlRadius: 2 },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'Count standing operatives within 2 cells of the centre (the hill).',
+          'The team with more operatives on the hill controls it and scores 2 VP.',
+          'Tie or empty hill = nobody scores.',
+          'Streak bonus: +1 VP for each extra round in a row you hold the hill (max +2).'
+        ]
+      },
+      aiHints: { seek: 'centre', aggression: 0.6 }
+    },
+    {
+      id: 'rescue', name: 'Rescue Mission', icon: 'heart', rounds: 4, symmetric: true,
+      description: 'Friendly pals are stuck in bubble-cages around the board. Stand next to a cage and open it to set them free!',
+      howToWin: 'Rescue more pals than the other team.',
+      setup: { cages: 'one on each map objective; plus one in the centre if the map has an even count', rescueAction: 'Use (1 AP) while next to the cage', controlRadius: 1 },
+      scoring: {
+        when: 'onEvent',
+        rules: [
+          'A cage opens when an operative uses Use (1 AP) next to it and no enemy is within 1 cell of the cage.',
+          'Each opened cage = 2 VP for the team that opened it. Cages can only be opened once.',
+          'End bonus: +2 VP to a team that rescued more than half of all pals.',
+          'Early end: all cages opened.'
+        ]
+      },
+      aiHints: { seek: 'cages', aggression: 0.3 }
+    },
+    {
+      id: 'recon', name: 'Recon Run', icon: 'eye', rounds: 4, symmetric: true,
+      description: 'Explore! Send your scouts to scan each beacon. The first team to scan a beacon gets the points.',
+      howToWin: 'Scan as many beacons as you can, and keep your scanners safe.',
+      setup: { useMapObjectives: true, scanAction: 'Use (1 AP) while on or next to the beacon', controlRadius: 1 },
+      scoring: {
+        when: 'onEvent+endOfRound',
+        rules: [
+          'Use (1 AP) on or next to a beacon to scan it for your team.',
+          'First scan of a beacon = 2 VP. If the other team scans it later, they get 1 VP.',
+          'At the end of each round, +1 VP for each beacon you scanned that has one of your operatives within 1 cell (holding the scan).',
+          'Scout bonus: if a Scout does the scan, +1 VP (once per beacon).'
+        ]
+      },
+      aiHints: { seek: 'unscanned', aggression: 0.3 }
+    },
+    {
+      id: 'last-stand', name: 'Last Stand', icon: 'shield', rounds: 5, symmetric: false,
+      description: 'Team 2 guards the middle beacon with a little fort. Team 1 tries to take it before time runs out. Then swap sides!',
+      howToWin: 'Defenders: hold the middle when the battle ends. Attackers: take the middle and keep it.',
+      setup: { attacker: 1, defender: 2, hill: 'map objective closest to the centre', controlRadius: 2, defenderBonusCover: 'optional: treat defenders within 2 of the middle as in light cover in round 1' },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'Middle beacon is controlled by the team with more standing operatives within 2 cells of it.',
+          'Starting round 2: defenders score 1 VP at the end of each round they control the middle.',
+          'Starting round 2: attackers score 2 VP at the end of each round they control the middle.',
+          'Attackers win early if they control the middle at the end of two rounds in a row.',
+          'Play twice, swapping sides, and add the scores for a fair match.'
+        ]
+      },
+      aiHints: { seek: 'centre', aggression: 0.8 }
+    }
+  ];
+
+  function getMission(id) { for (var i = 0; i < MISSIONS.length; i++) if (MISSIONS[i].id === id) return MISSIONS[i]; return null; }
+
+  /** Create the memory object a mission needs. Call once at match start. */
+  function createMissionState(missionId, state) {
+    var m = { id: missionId, vp: { 1: 0, 2: 0 }, log: [], finished: false };
+    var objs = (state && state.objectives) || [];
+    var w = (state && state.width) || 16;
+    if (missionId === 'capture-flag') {
+      m.flags = {};
+      [1, 2].forEach(function (t) {
+        var z = (state.deploy && state.deploy[t]) || [];
+        var home = z.length ? z[Math.floor(z.length / 2)] : { x: t === 1 ? 0 : w - 1, y: 6 };
+        m.flags[t] = { team: t, x: home.x, y: home.y, home: { x: home.x, y: home.y }, carrier: null, atHome: true };
+      });
+      m.captures = { 1: 0, 2: 0 };
+    }
+    if (missionId === 'escort-vip') {
+      var z1 = (state.deploy && state.deploy[1]) || [{ x: 0, y: 6 }];
+      var s = z1[Math.floor(z1.length / 2)];
+      m.vip = { x: s.x, y: s.y, down: false, team: 1, isVip: true, id: 'vip' };
+      m.escaped = false;
+    }
+    if (missionId === 'sabotage') { m.charges = {}; m.plantedEver = { 1: {}, 2: {} }; }
+    if (missionId === 'king-of-the-hill') { m.streak = { team: 0, n: 0 }; m.hill = centreOf(state || {}); }
+    if (missionId === 'rescue') {
+      m.cages = objs.map(function (o, i) { return { id: 'cage' + i, x: o.x, y: o.y, opened: false, by: 0 }; });
+      m.rescued = { 1: 0, 2: 0 };
+    }
+    if (missionId === 'recon') {
+      m.scans = {};
+      objs.forEach(function (o, i) { m.scans[i] = { first: 0, by: { 1: false, 2: false }, scoutBonus: { 1: false, 2: false } }; });
+    }
+    if (missionId === 'last-stand') {
+      var c = centreOf(state || {}), best = objs[0] || c, bd = Infinity;
+      objs.forEach(function (o) { var d = dist(o, c); if (d < bd) { bd = d; best = o; } });
+      m.hill = { x: best.x, y: best.y }; m.attackerStreak = 0;
+    }
+    return m;
+  }
+
+  function add(m, team, n, why) { if (!n) return; m.vp[team] += n; m.log.push({ team: team, vp: n, why: why }); }
+
+  /* ---------- event hook: call when an operative uses Grab / Use ----------
+   * event = { type: 'grab'|'use'|'drop'|'down'|'vipMoved', team, unit, target }
+   * Returns list of scoring notes (may be empty).
+   */
+  function onEvent(missionId, state, ev) {
+    var m = state.mission, before = m.log.length;
+    var units = state.units || [];
+    if (missionId === 'capture-flag') {
+      var mine = m.flags[ev.team], theirs = m.flags[other(ev.team)];
+      if (ev.type === 'grab' && ev.unit) {
+        // pick up enemy flag if next to it and not carried
+        if (theirs.carrier === null && dist(ev.unit, theirs) <= 1) { theirs.carrier = ev.unit.id; theirs.atHome = false; ev.unit.carrying = 'flag' + other(ev.team); m.log.push({ team: ev.team, vp: 0, why: 'Picked up the enemy flag!' }); }
+        // return own flag if dropped
+        else if (mine.carrier === null && !mine.atHome && dist(ev.unit, mine) <= 1) { mine.x = mine.home.x; mine.y = mine.home.y; mine.atHome = true; m.log.push({ team: ev.team, vp: 0, why: 'Flag returned home!' }); }
+      }
+      if ((ev.type === 'down' || ev.type === 'drop') && ev.unit && ev.unit.carrying) {
+        [1, 2].forEach(function (t) { var f = m.flags[t]; if (f.carrier === ev.unit.id) { f.carrier = null; f.x = ev.unit.x; f.y = ev.unit.y; } });
+        ev.unit.carrying = null;
+      }
+      if (ev.type === 'move' && ev.unit) {
+        // carrier position follows; check capture
+        [1, 2].forEach(function (t) { var f = m.flags[t]; if (f.carrier === ev.unit.id) { f.x = ev.unit.x; f.y = ev.unit.y; } });
+        if (theirs.carrier === ev.unit.id && inDeploy(state, ev.team, ev.unit) && mine.atHome && mine.carrier === null) {
+          add(m, ev.team, 3, 'Captured the flag!');
+          m.captures[ev.team]++;
+          theirs.carrier = null; theirs.x = theirs.home.x; theirs.y = theirs.home.y; theirs.atHome = true; ev.unit.carrying = null;
+          if (m.captures[ev.team] >= 2) m.finished = true;
+        }
+      }
+    }
+    if (missionId === 'escort-vip') {
+      if (ev.type === 'vipMoved' && ev.pos) { m.vip.x = ev.pos.x; m.vip.y = ev.pos.y; }
+      if (ev.type === 'vipDown') m.vip.down = true;
+      if (!m.escaped && !m.vip.down && inDeploy(state, 2, m.vip)) { m.escaped = true; add(m, 1, 4, 'The VIP made it to the exit!'); m.finished = true; }
+      if (m.vip.down && !m.vipScoredDown) { m.vipScoredDown = true; add(m, 2, 2, 'The VIP was stopped!'); m.finished = true; }
+    }
+    if (missionId === 'sabotage' && ev.type === 'use' && ev.unit) {
+      var objs = state.objectives || [], w = state.width || 16;
+      objs.forEach(function (o, i) {
+        if (dist(ev.unit, o) > 1) return;
+        var enemyHalf = ev.team === 1 ? (o.x >= Math.floor(w / 2) - 0) : (o.x < Math.ceil(w / 2));
+        var centre = (o.x === Math.floor((w - 1) / 2) || o.x === Math.ceil((w - 1) / 2));
+        if (!enemyHalf && !centre) {
+          // own half: can defuse enemy charge
+          if (m.charges[i] && m.charges[i] !== ev.team && near(units, o, 1, other(ev.team)).length === 0) { delete m.charges[i]; m.log.push({ team: ev.team, vp: 0, why: 'Defused a charge!' }); }
+          return;
+        }
+        if (!m.charges[i]) { m.charges[i] = ev.team; m.plantedEver[ev.team][i] = true; m.log.push({ team: ev.team, vp: 0, why: 'Planted a spark-charge!' }); }
+      });
+    }
+    if (missionId === 'rescue' && ev.type === 'use' && ev.unit) {
+      m.cages.forEach(function (c) {
+        if (c.opened || dist(ev.unit, c) > 1) return;
+        if (near(units, c, 1, other(ev.team)).length > 0) return;
+        c.opened = true; c.by = ev.team; m.rescued[ev.team]++;
+        add(m, ev.team, 2, 'Rescued a pal!');
+      });
+      if (m.cages.length && m.cages.every(function (c) { return c.opened; })) m.finished = true;
+    }
+    if (missionId === 'recon' && ev.type === 'use' && ev.unit) {
+      (state.objectives || []).forEach(function (o, i) {
+        if (dist(ev.unit, o) > 1) return;
+        var s = m.scans[i];
+        if (s.by[ev.team]) return;
+        s.by[ev.team] = true;
+        if (!s.first) { s.first = ev.team; add(m, ev.team, 2, 'First to scan this beacon!'); }
+        else add(m, ev.team, 1, 'Scanned a beacon!');
+        if (/scout/i.test(ev.unit.role || '') && !s.scoutBonus[ev.team]) { s.scoutBonus[ev.team] = true; add(m, ev.team, 1, 'Scout bonus!'); }
+      });
+    }
+    return m.log.slice(before);
+  }
+
+  /* ---------- end-of-round scoring ----------
+   * Returns { vp: {1,2} (totals), gained: {1,2} (this round), notes: [...], finished: bool, winner: 0|1|2 }
+   */
+  function scoreRound(missionId, state) {
+    var m = state.mission || (state.mission = createMissionState(missionId, state));
+    var units = state.units || [], objs = state.objectives || [];
+    var before = { 1: m.vp[1], 2: m.vp[2] }, logStart = m.log.length;
+    var r = state.round, last = r >= (state.rounds || (getMission(missionId) || {}).rounds || 4);
+    var t, c;
+
+    if (missionId === 'hold-objectives') {
+      objs.forEach(function (o, i) { c = controller(units, o, 1); if (c) add(m, c, 1, 'Held beacon ' + (i + 1)); });
+    } else if (missionId === 'capture-flag') {
+      [1, 2].forEach(function (team) { var f = m.flags[other(team)]; if (f.carrier !== null && units.some(function (u) { return u.id === f.carrier && !u.down; })) add(m, team, 1, 'Carrying the enemy flag'); });
+    } else if (missionId === 'escort-vip') {
+      if (!m.vip.down && !m.escaped) add(m, 1, 1, 'VIP still going');
+      if (last || m.finished) {
+        if (!m.escaped && !m.vipEndScored) {
+          m.vipEndScored = true;
+          var exitX = (state.width || 16) - 1;
+          var away = Math.floor(Math.max(0, exitX - m.vip.x) / 4);
+          add(m, 2, away, 'VIP kept ' + (exitX - m.vip.x) + ' columns from the exit');
+        }
+      }
+    } else if (missionId === 'sabotage') {
+      Object.keys(m.charges).forEach(function (i) { add(m, m.charges[i], 2, 'Spark-charge went off on target ' + (+i + 1) + '!'); });
+      m.charges = {};
+      if (last) {
+        var w = state.width || 16;
+        [1, 2].forEach(function (team) {
+          var targets = objs.filter(function (o) { var enemyHalf = team === 1 ? o.x >= w / 2 : o.x < w / 2; return enemyHalf; });
+          var all = targets.length && targets.every(function (o) { return m.plantedEver[team][objs.indexOf(o)]; });
+          if (all) add(m, team, 1, 'Sabotaged every enemy target!');
+        });
+      }
+    } else if (missionId === 'king-of-the-hill') {
+      c = controller(units, m.hill, 2);
+      if (c) {
+        add(m, c, 2, 'King of the Hill!');
+        if (m.streak.team === c) m.streak.n++; else { m.streak.team = c; m.streak.n = 1; }
+        var bonus = Math.min(2, m.streak.n - 1);
+        add(m, c, bonus, 'Streak bonus x' + m.streak.n);
+      } else { m.streak = { team: 0, n: 0 }; }
+    } else if (missionId === 'rescue') {
+      if (last || m.finished) {
+        if (!m.rescueEndScored) {
+          m.rescueEndScored = true;
+          [1, 2].forEach(function (team) { if (m.rescued[team] > m.cages.length / 2) add(m, team, 2, 'Rescued most of the pals!'); });
+        }
+      }
+    } else if (missionId === 'recon') {
+      objs.forEach(function (o, i) {
+        [1, 2].forEach(function (team) { if (m.scans[i].by[team] && near(units, o, 1, team).length > 0 && controller(units, o, 1) === team) add(m, team, 1, 'Holding scanned beacon ' + (i + 1)); });
+      });
+    } else if (missionId === 'last-stand') {
+      c = controller(units, m.hill, 2);
+      if (r >= 2) {
+        if (c === 2) add(m, 2, 1, 'Defenders held the middle');
+        if (c === 1) add(m, 1, 2, 'Attackers took the middle!');
+      }
+      m.attackerStreak = c === 1 ? m.attackerStreak + 1 : 0;
+      if (m.attackerStreak >= 2) m.finished = true;
+    }
+
+    var finished = m.finished || last;
+    // wipe-out: a team with no standing units loses unless mission says otherwise
+    var a1 = alive(units, 1).length, a2 = alive(units, 2).length;
+    if (units.length && (a1 === 0 || a2 === 0)) finished = true;
+    var winner = 0;
+    if (finished) {
+      if (m.vp[1] > m.vp[2]) winner = 1; else if (m.vp[2] > m.vp[1]) winner = 2;
+      else { // tie-break: more operatives standing
+        if (a1 > a2) winner = 1; else if (a2 > a1) winner = 2;
+      }
+    }
+    return { vp: { 1: m.vp[1], 2: m.vp[2] }, gained: { 1: m.vp[1] - before[1], 2: m.vp[2] - before[2] },
+             notes: m.log.slice(logStart), finished: finished, winner: winner };
+  }
+
+  var api = {
+    version: '0.1.0-pack',
+    MISSIONS: MISSIONS,
+    list: function () { return MISSIONS.map(function (m) { return { id: m.id, name: m.name, description: m.description, rounds: m.rounds, symmetric: m.symmetric }; }); },
+    getMission: getMission,
+    createMissionState: createMissionState,
+    onEvent: onEvent,
+    scoreRound: scoreRound,
+    controller: controller,
+    helpers: { dist: dist, controller: controller, near: near }
+  };
+  root.SkirmishMissions = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+/* Project Skirmish - content pack 2 (content only, no dependencies)
+ * Exposes: window.SkirmishContent2 (browser) and module.exports (node, for tests).
+ *
+ * Contents:
+ *   maps      8 new battlefields in the packs/maps.js tile format (16 x 12)
+ *   missions  6 new standalone missions with new objective types (full rules + reference scorer)
+ *   campaign  "Operation Ember", 7 missions with briefings, debriefs and a final boss
+ *   codex     20 lore entries
+ *   hooks     reference implementations of the new objective logic (pure functions)
+ *   register  adds everything to the core data (MAPS, MISSIONS, campaigns, codex)
+ *
+ * Map tile characters (same as packs/maps.js):
+ *   '.'  open ground          ','  difficult terrain (slow)   'l'  light cover (blocks move)
+ *   'h'  heavy cover (blocks move and sight)                  '#'  wall (blocks move and sight)
+ *   'e'  elevation (high ground)   'o'  objective marker      '1'/'2'  deployment zones
+ */
+(function (root) {
+  'use strict';
+
+  var VERSION = '1.1.0';
+  // The core currently plays RULES.rounds (4) turning points; 5-round missions are capped to this
+  // until the core supports per-mission round counts (see CONTENT2-README.md).
+  var RULES_ROUNDS = 4;
+
+  // =====================================================================
+  // 1. MAPS
+  // =====================================================================
+  // Every map is mirror-symmetric left to right (team 1 left, team 2 right),
+  // so both sides get the same cover, high ground and distances.
+  var MAPS = [
+    { id: 'ashen-district', name: 'Ashen District', theme: 'city', layout: 'urban ruins',
+      flavor: 'A shattered residential quarter. Collapsed blocks form a maze of alleys, and one raised plaza overlooks the crossroads.',
+      rows: [
+        '11..#......#..22',
+        '11.l#..ll..#l.22',
+        '11.o#......#o.22',
+        '11....e..e....22',
+        '11##.l....l.##22',
+        '11..h......h..22',
+        '11..h......h..22',
+        '11##.l....l.##22',
+        '11....e..e....22',
+        '11.o#......#o.22',
+        '11.l#..ll..#l.22',
+        '11..#......#..22'
+      ] },
+    { id: 'cinder-refinery', name: 'Cinder Refinery', theme: 'factory', layout: 'refinery',
+      flavor: 'Cracking towers and pipe runs split the plant into lanes. Slow pools of coolant sludge fill the low ground.',
+      rows: [
+        '11.e..####..e.22',
+        '11....#..#....22',
+        '11.l..#oo#..l.22',
+        '11,,........,,22',
+        '11..##....##..22',
+        '11l....hh....l22',
+        '11l....hh....l22',
+        '11..##....##..22',
+        '11,,........,,22',
+        '11.l..#oo#..l.22',
+        '11....#..#....22',
+        '11.e..####..e.22'
+      ] },
+    { id: 'greywater-span', name: 'Greywater Span', theme: 'city', layout: 'bridge choke',
+      flavor: 'A broken causeway over the Greywater flood channel. Three spans cross the gap; whoever holds them decides the fight.',
+      rows: [
+        '11..l..##..l..22',
+        '11e....##....e22',
+        '11.....,,.....22',
+        '11...o....o...22',
+        '11l....##....l22',
+        '11.....,,.....22',
+        '11.....,,.....22',
+        '11l....##....l22',
+        '11...o....o...22',
+        '11.....,,.....22',
+        '11e....##....e22',
+        '11..l..##..l..22'
+      ] },
+    { id: 'downed-lancer', name: 'Downed Lancer', theme: 'ship', layout: 'crashed dropship',
+      flavor: 'A Lancer-class dropship came down hard and broke its back. The torn hull splits the field, and the raised wings make good firing positions.',
+      rows: [
+        '11...l.##.l...22',
+        '11..e..##..e..22',
+        '11..ee....ee..22',
+        '11.l........l.22',
+        '11###......###22',
+        '11....o..o....22',
+        '11....o..o....22',
+        '11###......###22',
+        '11.l........l.22',
+        '11..ee....ee..22',
+        '11..e..##..e..22',
+        '11...l.##.l...22'
+      ] },
+    { id: 'halo-relay', name: 'Halo Relay', theme: 'temple', layout: 'orbital relay',
+      flavor: 'A relay station in low orbit, its dish torn open to vacuum. Sealed bulkheads and gantry platforms ring the central array.',
+      rows: [
+        '11....####....22',
+        '11.l..#..#..l.22',
+        '11....#oo#....22',
+        '11..ee....ee..22',
+        '11h..........h22',
+        '11..#..ll..#..22',
+        '11..#..ll..#..22',
+        '11h..........h22',
+        '11..ee....ee..22',
+        '11....#oo#....22',
+        '11.l..#..#..l.22',
+        '11....####....22'
+      ] },
+    { id: 'saltmarsh-line', name: 'Saltmarsh Line', theme: 'junk', layout: 'trenches',
+      flavor: 'Old siege works cut through the saltmarsh. Zigzag trench lines give cover to anyone willing to crawl, and mud slows every advance.',
+      rows: [
+        '11..,,....,,..22',
+        '11hhe..oo..ehh22',
+        '11....,..,....22',
+        '11..l......l..22',
+        '11hhh..hh..hhh22',
+        '11....,..,....22',
+        '11....,..,....22',
+        '11hhh..hh..hhh22',
+        '11..l......l..22',
+        '11....,..,....22',
+        '11hhe..oo..ehh22',
+        '11..,,....,,..22'
+      ] },
+    { id: 'deepwell-vault', name: 'Deepwell Vault', theme: 'factory', layout: 'vault interior',
+      flavor: 'An archive vault buried under the old capital. Armored stacks and sealed doors divide it into corridors with few long sightlines.',
+      rows: [
+        '11..##....##..22',
+        '11..##.ll.##..22',
+        '11.....oo.....22',
+        '11.##......##.22',
+        '11.##..ee..##.22',
+        '11l..........l22',
+        '11l..........l22',
+        '11.##..ee..##.22',
+        '11.##......##.22',
+        '11.....oo.....22',
+        '11..##.ll.##..22',
+        '11..##....##..22'
+      ] },
+    { id: 'gale-ridge', name: 'Gale Ridge', theme: 'canyon', layout: 'storm-swept ridge',
+      flavor: 'A knife-edge ridge above the storm line. Wind-scoured rock gives long fields of fire from the high ground, and loose scree slows the climb.',
+      rows: [
+        '11..ee.##.ee..22',
+        '11.eee.##.eee.22',
+        '11..e.,oo,.e..22',
+        '11....,..,....22',
+        '11.l........l.22',
+        '11h....ee....h22',
+        '11h....ee....h22',
+        '11.l........l.22',
+        '11....,..,....22',
+        '11..e.,oo,.e..22',
+        '11.eee.##.eee.22',
+        '11..ee.##.ee..22'
+      ] }
+  ];
+
+  // Load-time sanity check: every map must be 16 x 12.
+  MAPS.forEach(function (m) {
+    m.rows.forEach(function (r, i) { if (r.length !== 16) throw new Error('content2 map ' + m.id + ' row ' + i + ' length ' + r.length); });
+    if (m.rows.length !== 12) throw new Error('content2 map ' + m.id + ' has ' + m.rows.length + ' rows');
+  });
+
+  var LEGEND = {
+    '.': { id: 'open', walkable: true, blocksSight: false, cover: 'none', moveCost: 1, height: 0 },
+    ',': { id: 'difficult', walkable: true, blocksSight: false, cover: 'none', moveCost: 2, height: 0, difficult: true },
+    'l': { id: 'light', walkable: false, blocksSight: false, cover: 'light', moveCost: Infinity, height: 1 },
+    'h': { id: 'heavy', walkable: false, blocksSight: true, cover: 'heavy', moveCost: Infinity, height: 1 },
+    '#': { id: 'wall', walkable: false, blocksSight: true, cover: 'none', moveCost: Infinity, height: 2 },
+    'e': { id: 'elevation', walkable: true, blocksSight: false, cover: 'none', moveCost: 1, height: 1 },
+    'o': { id: 'objective', walkable: true, blocksSight: false, cover: 'none', moveCost: 1, height: 0, objective: true },
+    '1': { id: 'deploy1', walkable: true, blocksSight: false, cover: 'none', moveCost: 1, height: 0, deploy: 1 },
+    '2': { id: 'deploy2', walkable: true, blocksSight: false, cover: 'none', moveCost: 1, height: 0, deploy: 2 }
+  };
+  var TO_CORE = { '.': '.', ',': 'r', 'l': 'c', 'h': '#', '#': '#', 'e': 'h', 'o': '.', '1': '.', '2': '.' };
+
+  function isWalkable(ch) { var L = LEGEND[ch]; return !!(L && L.walkable); }
+
+  function parse(map) {
+    var rows = map.rows, h = rows.length, w = rows[0].length;
+    var grid = [], deploy = { 1: [], 2: [] }, objectives = [];
+    for (var y = 0; y < h; y++) {
+      grid.push([]);
+      for (var x = 0; x < w; x++) {
+        var ch = rows[y][x];
+        grid[y].push(ch);
+        if (ch === '1') deploy[1].push({ x: x, y: y });
+        if (ch === '2') deploy[2].push({ x: x, y: y });
+        if (ch === 'o') objectives.push({ x: x, y: y });
+      }
+    }
+    return { id: map.id, name: map.name, flavor: map.flavor, theme: map.theme, width: w, height: h,
+             rows: rows.slice(), grid: grid, deploy: deploy, objectives: objectives, legend: LEGEND };
+  }
+
+  /** Same output as SkirmishMaps.toCoreFormat: { id, name, flavor, rows, half, points, deploy, rotational }. */
+  function toCoreFormat(map) {
+    var p = parse(map);
+    var rows = p.rows.map(function (r) { return r.split('').map(function (c) { return TO_CORE[c] || '.'; }).join(''); });
+    var half = rows.map(function (r) { return r.slice(0, Math.floor(p.width / 2)); });
+    var rot = true;
+    for (var y = 0; y < p.height; y++) for (var x = 0; x < p.width; x++) if (rows[y][x] !== rows[p.height - 1 - y][p.width - 1 - x]) rot = false;
+    return { id: p.id, name: p.name, flavor: p.flavor, theme: p.theme, rows: rows, half: half, rotational: rot,
+             points: p.objectives.map(function (o) { return [o.x + 0.5, o.y + 0.5]; }),
+             deploy: { 1: p.deploy[1], 2: p.deploy[2] } };
+  }
+
+  function getMap(id) { for (var i = 0; i < MAPS.length; i++) if (MAPS[i].id === id) return MAPS[i]; return null; }
+
+  // =====================================================================
+  // helpers shared by the reference hooks
+  // =====================================================================
+  function cheb(a, b) { return Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y)); }
+  /** Team with more standing units within r cells; 0 = nobody or tie. */
+  function controller(units, pos, r) {
+    var a = nearCount(units, pos, r, 1), b = nearCount(units, pos, r, 2);
+    return a > b ? 1 : b > a ? 2 : 0;
+  }
+  function other(t) { return t === 1 ? 2 : 1; }
+  function addVP(m, team, n, why) { m.vp[team] += n; m.log.push({ team: team, vp: n, why: why, text: why }); }
+
+  // =====================================================================
+  // 2. MISSIONS (standalone, new objective types)
+  // =====================================================================
+  // fallback = the closest existing core mission, so each one is playable in
+  // some form before the core adds the new hooks (see CONTENT2-README.md).
+  var MISSIONS = [
+    {
+      id: 'c2-extraction', name: 'Extraction', icon: 'evac', rounds: 5, symmetric: false,
+      objectiveType: 'extraction', fallback: 'artifact', packFallback: 'capture-flag',
+      attacker: 1, defender: 2,
+      description: 'A stranded operative is pinned down in the middle of the kill zone. Team 1 must reach them, recover them and carry them back to its own lines. Team 2 tries to stop the recovery.',
+      howToWin: 'Recover the stranded operative and carry them into your deployment zone before time runs out. The defenders win by keeping the operative out of your hands.',
+      maps: ['downed-lancer', 'ashen-district', 'saltmarsh-line', 'crashed-ship', 'scrapyard'],
+      setup: {
+        asset: { name: 'Stranded operative', at: 'centre of the board', carry: true },
+        recoverAction: 'Recover (1 AP) while on or next to the stranded operative. The carrier moves normally but cannot Shoot.',
+        dropRule: 'If the carrier is taken out of action, the operative is dropped on that square and can be recovered again by team 1.',
+        extractZone: 'team 1 deployment zone (columns 0-1)',
+        controlRadius: 1
+      },
+      scoring: {
+        when: 'onEvent+endOfGame',
+        rules: [
+          'Team 1 scores 2 VP the first time it recovers the stranded operative.',
+          'Extraction: the carrier ends a move inside team 1\'s deployment zone = 6 VP for team 1, and the mission ends at once.',
+          'If the mission reaches the end of Turning Point 5 without extraction, team 2 scores 4 VP.',
+          'Each enemy operative taken out of action = 1 VP.',
+          'Most VP wins. Play twice, swapping roles, for a fair result.'
+        ]
+      },
+      core: { base: 'artifact', artifact: [8, 6], koVP: 1, ownPoints: true, points: [] },
+      aiHints: { attacker: { seek: 'asset', then: 'ownDeploy' }, defender: { seek: 'asset', guard: true }, aggression: 0.6 }
+    },
+    {
+      id: 'c2-hold-the-line', name: 'Hold the Line', icon: 'shield', rounds: 5, symmetric: false,
+      objectiveType: 'holdLine', fallback: 'laststand', packFallback: 'last-stand',
+      attacker: 2, defender: 1,
+      description: 'Team 1 holds a fortified line around the central strongpoint while Team 2 attacks in waves. Survival is the objective: every turning point the line holds is a turning point won.',
+      howToWin: 'Defenders win if they still control the strongpoint when the fifth turning point ends. Attackers win by taking it.',
+      maps: ['saltmarsh-line', 'greywater-span', 'gale-ridge', 'canyon', 'factory'],
+      setup: {
+        strongpoint: { at: 'centre of the board', radius: 2 },
+        fortifications: 'defenders deploy in columns 0-3; attackers in columns 14-15',
+        waves: 'attackers may bring in one reserve operative at the start of Turning Points 3 and 5 (optional rule)',
+        controlRadius: 2
+      },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'The strongpoint is controlled by the team with more standing operatives within 2 cells of the centre.',
+          'From Turning Point 2 on, the defenders score 2 VP at the end of each turning point they control the strongpoint.',
+          'From Turning Point 2 on, the attackers score 3 VP at the end of each turning point they control the strongpoint.',
+          'If the attackers control the strongpoint at the end of two turning points in a row, the line is broken and the mission ends.',
+          'If either team is wiped out, the mission ends. Most VP wins; ties go to the team with more operatives standing.'
+        ]
+      },
+      core: { base: 'capture', ownPoints: true, points: [[8, 6]], controlRange: 2.2, vpEach: 3, koVP: 0 },
+      aiHints: { defender: { hold: 'strongpoint', aggression: 0.3 }, attacker: { seek: 'strongpoint', aggression: 0.8 } }
+    },
+    {
+      id: 'c2-sabotage', name: 'Sabotage', icon: 'charge', rounds: 4, symmetric: true,
+      objectiveType: 'sabotage', fallback: 'sabotage', packFallback: 'sabotage',
+      description: 'Both teams carry demolition charges. Plant them on the enemy supply nodes, guard them until they detonate, and defuse the charges planted on your own side.',
+      howToWin: 'Detonate more charges than the other team.',
+      maps: ['cinder-refinery', 'halo-relay', 'factory', 'junkyard', 'outpost'],
+      setup: {
+        nodes: 'four supply nodes: two on each half of the board (the map objectives)',
+        targets: 'each team plants on the two nodes in the enemy half',
+        plantAction: 'Plant Charge (1 AP) while on or next to an enemy node that has no charge.',
+        defuseAction: 'Defuse (1 AP) while on or next to a node on your own half that carries an enemy charge, if no enemy operative is within 1 cell.',
+        controlRadius: 1
+      },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'A charge detonates at the end of the turning point after the one in which it was planted, unless it was defused.',
+          'Each detonation = 3 VP for the team that planted it. The node stays on the board and can be planted again later.',
+          'Each successful defuse = 1 VP for the team that defused it.',
+          'Bonus: +2 VP at the end of the game to a team that detonated charges on both enemy nodes.',
+          'Most VP wins.'
+        ]
+      },
+      core: { base: 'terminals', terminals: [[5, 2], [10, 9], [5, 9], [10, 2]], koVP: 0 },
+      aiHints: { seek: 'enemyNodes', guard: 'ownNodes', aggression: 0.5 }
+    },
+    {
+      id: 'c2-vip-escort', name: 'Escort Detail', icon: 'vip', rounds: 5, symmetric: false,
+      objectiveType: 'vipEscort', fallback: 'escort', packFallback: 'escort-vip',
+      attacker: 1, defender: 2,
+      description: 'Team 1 escorts a field envoy across the kill zone to the far extraction pad. The envoy moves slowly and must stay close to an escort. Team 2 is waiting in ambush.',
+      howToWin: 'Escort: get the envoy to the extraction pad. Ambushers: stop the envoy or take the escort apart.',
+      maps: ['greywater-span', 'ashen-district', 'deepwell-vault', 'ruined-city', 'temple'],
+      setup: {
+        vip: { name: 'Field Envoy', hp: 8, move: 3, start: 'middle of team 1 deployment zone',
+               rules: 'Moved by team 1 as if it were one of its operatives (2 AP, no attacks). It cannot be escorted through difficult terrain faster than 2 squares per move.' },
+        guard: 'The envoy can only move while at least one standing team 1 operative is within 2 cells (before or after the move).',
+        exit: 'team 2 deployment zone (columns 14-15)',
+        controlRadius: 1
+      },
+      scoring: {
+        when: 'endOfRound+endOfGame',
+        rules: [
+          'Team 1 scores 1 VP at the end of each turning point in which the envoy is still standing and at least one column closer to the exit than at the start of that turning point.',
+          'Team 1 scores 5 VP when the envoy ends a move inside the exit zone, and the mission ends.',
+          'Team 2 scores 4 VP if the envoy is taken out of action.',
+          'At the end of the game, team 2 scores 1 VP for every full 4 columns the envoy is short of the exit.',
+          'Play twice, swapping roles, and add the scores.'
+        ]
+      },
+      core: { base: 'artifact', artifact: [3, 6], koVP: 1, ownPoints: true, points: [] },
+      aiHints: { attacker: { seek: 'exit', escort: true }, defender: { seek: 'vip', aggression: 0.7 } }
+    },
+    {
+      id: 'c2-data-recovery', name: 'Data Recovery', icon: 'data', rounds: 4, symmetric: true,
+      objectiveType: 'dataRecovery', fallback: 'recon', packFallback: 'recon',
+      description: 'Four data caches are scattered across the kill zone, each holding part of a cipher. Download them before the link window closes, and carry the data home.',
+      howToWin: 'Hold more downloaded data at the end of the fourth turning point. After that the link window closes and no more data can be recovered.',
+      maps: ['deepwell-vault', 'halo-relay', 'outpost', 'ice-base', 'temple'],
+      setup: {
+        caches: 'four data caches (the map objectives, or terminals)',
+        downloadAction: 'Download (1 AP) while on or next to a cache. The operative then carries that data core.',
+        carryRule: 'A carrier moves normally. If the carrier is taken out of action, the core drops on that square and either team can pick it up (1 AP).',
+        turnLimit: 4,
+        controlRadius: 1
+      },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'At the end of each turning point, a team scores 1 VP for each data core carried by one of its standing operatives.',
+          'A team scores 1 extra VP for each carried core whose carrier is inside its own deployment zone (secured data).',
+          'After Turning Point 4 the link window closes and the mission ends.',
+          'Most VP wins; ties go to the team with more operatives standing.'
+        ]
+      },
+      core: { base: 'terminals', firstVP: 2, terminals: [[5, 3], [10, 8], [6, 8], [9, 3]], koVP: 0 },
+      aiHints: { seek: 'caches', then: 'ownDeploy', aggression: 0.5 }
+    },
+    {
+      id: 'c2-king-of-the-hill', name: 'Crown of the Ridge', icon: 'crown', rounds: 5, symmetric: true,
+      objectiveType: 'kingOfTheHill', fallback: 'koth', packFallback: null,
+      description: 'One commanding position dominates the battlefield. Whoever holds it at the end of a turning point is crowned, and a crown held through several turning points is worth more each time.',
+      howToWin: 'Hold the hill more often, and hold it longer, than the other team.',
+      maps: ['gale-ridge', 'halo-relay', 'saltmarsh-line', 'canyon', 'plaza'],
+      setup: { hill: 'centre of the board', hillRadius: 2, controlRadius: 2 },
+      scoring: {
+        when: 'endOfRound',
+        rules: [
+          'The hill is controlled by the team with more standing operatives within 2 cells of the centre.',
+          'From Turning Point 2 on, the controlling team scores 2 VP.',
+          'Streak bonus: if the same team controlled the hill at the end of the previous turning point, it scores +1 VP for each turning point in the streak beyond the first, up to +3.',
+          'If neither team controls the hill, both streaks reset.',
+          'Most VP after 5 turning points wins.'
+        ]
+      },
+      core: { base: 'capture', ownPoints: true, points: [[8, 6]], controlRange: 2.2, vpEach: 3, koVP: 0 },
+      aiHints: { seek: 'hill', aggression: 0.6 }
+    }
+  ];
+
+  function getMission(id) { for (var i = 0; i < MISSIONS.length; i++) if (MISSIONS[i].id === id) return MISSIONS[i]; return null; }
+
+  // =====================================================================
+  // Reference hooks for the new objective logic (pure, no core needed)
+  // =====================================================================
+  // Same call signature as packs/missions.js, so the core's v0.5 missions-pack
+  // adapter (src/packmissions.js) can drive these missions:
+  //   createMissionState(id, state) -> m          (store it as state.mission)
+  //   onEvent(id, state, ev)        -> notes[]    ev = { type, team, unit, pos }
+  //   scoreRound(id, state)         -> { vp, gained, notes, finished, winner }
+  // state = { round, rounds, width, height, units:[{id, team:1|2, side?, x, y, down, vip}],
+  //           deploy:{1:[{x,y}],2:[{x,y}]}, objectives:[{x,y}], mission:m }
+  // Event types used: 'use' / 'grab' (Interact next to an objective), 'move',
+  // 'down' (a unit was taken out of action), 'vipMoved' (pos), 'vipDown'.
+  function teamOf(u) { return u.team || (u.side !== undefined ? u.side + 1 : 0); }
+  function standing(units, team) { return units.filter(function (u) { return !u.down && !u.vip && (team === undefined || teamOf(u) === team); }); }
+  function nearCount(units, pos, r, team) { return standing(units, team).filter(function (u) { return cheb(u, pos) <= r; }).length; }
+  function unitById(state, id) { for (var i = 0; i < state.units.length; i++) if (state.units[i].id === id) return state.units[i]; return null; }
+  function note(m, from) { return m.log.slice(from); }
+
+  function createMissionState(id, state) {
+    var M = getMission(id);
+    if (!M) return null;
+    state = state || {};
+    var w = state.width || 16, h = state.height || 12;
+    var centre = { x: Math.floor(w / 2), y: Math.floor(h / 2) };
+    var objs = (state.objectives && state.objectives.length) ? state.objectives.map(function (o) { return { x: o.x, y: o.y }; }) : [];
+    var m = { id: id, type: M.objectiveType, rounds: Math.min(M.rounds, RULES_ROUNDS), vp: { 1: 0, 2: 0 }, log: [], finished: false };
+    if (m.type === 'extraction') {
+      // stranded operative: the objective nearest the centre
+      var best = centre, bd = Infinity;
+      objs.forEach(function (o) { var d = cheb(o, centre); if (d < bd) { bd = d; best = o; } });
+      m.asset = { x: best.x, y: best.y, carrier: null, recovered: false, extracted: false };
+    }
+    if (m.type === 'holdLine') { m.strongpoint = centre; m.attackerStreak = 0; }
+    if (m.type === 'sabotage') {
+      m.nodes = objs.map(function (o, i) { return { id: i, x: o.x, y: o.y, half: o.x < w / 2 ? 1 : 2, charge: null, plantedRound: 0 }; });
+      m.detonatedOn = { 1: {}, 2: {} };
+    }
+    if (m.type === 'vipEscort') { m.vip = { x: 1, y: centre.y, down: false, arrived: false, lastX: 1 }; }
+    if (m.type === 'dataRecovery') { m.cores = objs.map(function (o, i) { return { id: i, x: o.x, y: o.y, carrier: null, downloaded: false }; }); }
+    if (m.type === 'kingOfTheHill') { m.hill = centre; m.streak = { team: 0, n: 0 }; }
+    return m;
+  }
+
+  function inZone(state, team, pos) {
+    var z = (state.deploy && state.deploy[team]) || [];
+    if (z.length) return z.some(function (c) { return c.x === pos.x && c.y === pos.y; });
+    var w = state.width || 16;
+    return team === 1 ? pos.x <= 2 : pos.x >= w - 3;
+  }
+
+  function checkExtraction(m, state) {
+    if (m.asset.carrier === null || m.asset.extracted) return;
+    var c = unitById(state, m.asset.carrier);
+    if (c && !c.down && inZone(state, 1, c)) { m.asset.extracted = true; m.finished = true; addVP(m, 1, 6, 'Extraction complete'); }
+    else if (c) { m.asset.x = c.x; m.asset.y = c.y; }
+  }
+  function checkVip(m, state) {
+    if (m.vip.down || m.vip.arrived) return;
+    if (inZone(state, 2, m.vip)) { m.vip.arrived = true; m.finished = true; addVP(m, 1, 5, 'Envoy reached the extraction zone'); }
+  }
+  function carryingCore(m, uid) { for (var i = 0; i < m.cores.length; i++) if (m.cores[i].carrier === uid) return m.cores[i]; return null; }
+
+  /** Record a mission action or event. Returns the new log notes. */
+  function onEvent(id, state, ev) {
+    var m = state.mission;
+    if (!m || m.finished || !ev) return [];
+    var from = m.log.length, u = ev.unit || null, team = ev.team || (u ? teamOf(u) : 0), t = ev.type;
+    var use = (t === 'use' || t === 'grab' || t === 'recover' || t === 'plant' || t === 'defuse' || t === 'download' || t === 'pickup');
+
+    if (m.type === 'extraction') {
+      if (use && u && team === 1 && m.asset.carrier === null && cheb(u, m.asset) <= 1) {
+        m.asset.carrier = u.id; u.carrying = 'asset';
+        if (!m.asset.recovered) { m.asset.recovered = true; addVP(m, 1, 2, 'Stranded operative recovered'); }
+        else m.log.push({ team: 1, vp: 0, why: 'Stranded operative picked up again' });
+      }
+      if (t === 'down' && u && m.asset.carrier === u.id) {
+        m.asset.carrier = null; m.asset.x = u.x; m.asset.y = u.y; u.carrying = null;
+        m.log.push({ team: 2, vp: 0, why: 'Stranded operative dropped' });
+      }
+      if (t === 'down' && u && teamOf(u) === 2) addVP(m, 1, 1, 'Enemy operative taken out of action');
+      if (t === 'down' && u && teamOf(u) === 1 && !u.vip) addVP(m, 2, 1, 'Enemy operative taken out of action');
+      checkExtraction(m, state);
+    } else if (m.type === 'sabotage') {
+      if (use && u) m.nodes.forEach(function (n) {
+        if (cheb(u, n) > 1) return;
+        if (n.half === other(team)) {
+          if (n.charge === null) { n.charge = team; n.plantedRound = state.round || 1; m.log.push({ team: team, vp: 0, why: 'Charge planted on node ' + (n.id + 1) }); }
+        } else if (n.charge !== null && n.charge !== team) {
+          var guarded = standing(state.units, n.charge).some(function (g) { return cheb(g, n) <= 1; });
+          if (!guarded) { n.charge = null; addVP(m, team, 1, 'Charge defused on node ' + (n.id + 1)); }
+        }
+      });
+    } else if (m.type === 'vipEscort') {
+      if ((t === 'vipMoved' || t === 'vipMove') && ev.pos) { m.vip.x = ev.pos.x; m.vip.y = ev.pos.y; }
+      if (t === 'vipDown') { m.vip.down = true; }
+      if (t === 'down' && u && u.vip) m.vip.down = true;
+      if (m.vip.down && !m.vipScored) { m.vipScored = true; m.finished = true; addVP(m, 2, 4, 'Envoy taken out of action'); }
+      checkVip(m, state);
+    } else if (m.type === 'dataRecovery') {
+      if (use && u && !carryingCore(m, u.id)) {
+        for (var i = 0; i < m.cores.length; i++) {
+          var k = m.cores[i];
+          if (k.carrier === null && cheb(u, k) <= 1) {
+            k.carrier = u.id; u.carrying = 'core' + i;
+            if (!k.downloaded) { k.downloaded = true; m.log.push({ team: team, vp: 0, why: 'Data core ' + (i + 1) + ' downloaded' }); }
+            else m.log.push({ team: team, vp: 0, why: 'Data core ' + (i + 1) + ' picked up' });
+            break;
+          }
+        }
+      }
+      if (t === 'down' && u) m.cores.forEach(function (k, j) {
+        if (k.carrier === u.id) { k.carrier = null; k.x = u.x; k.y = u.y; u.carrying = null; m.log.push({ team: other(teamOf(u)), vp: 0, why: 'Data core ' + (j + 1) + ' dropped' }); }
+      });
+    }
+    return note(m, from);
+  }
+
+  /** Score the turning point that just ended. */
+  function scoreRound(id, state) {
+    var m = state.mission || (state.mission = createMissionState(id, state));
+    var before = { 1: m.vp[1], 2: m.vp[2] }, logStart = m.log.length, r = state.round, units = state.units || [], c;
+    var limit = Math.min(m.rounds, state.rounds || m.rounds);
+    var last = r >= limit;
+    if (m.type === 'extraction') {
+      checkExtraction(m, state);
+      if (last && !m.asset.extracted) addVP(m, 2, 4, 'The stranded operative was not extracted');
+    } else if (m.type === 'holdLine') {
+      c = controller(units, m.strongpoint, 2);
+      if (r >= 2) {
+        if (c === 1) addVP(m, 1, 2, 'Defenders held the line');
+        if (c === 2) addVP(m, 2, 3, 'Attackers broke into the strongpoint');
+      }
+      m.attackerStreak = c === 2 ? m.attackerStreak + 1 : 0;
+      if (m.attackerStreak >= 2) m.finished = true;
+    } else if (m.type === 'sabotage') {
+      m.nodes.forEach(function (n) {
+        if (n.charge !== null && r > n.plantedRound) {
+          addVP(m, n.charge, 3, 'Charge detonated on node ' + (n.id + 1));
+          m.detonatedOn[n.charge][n.id] = true;
+          n.charge = null;
+        }
+      });
+      if (last) [1, 2].forEach(function (t) {
+        var enemy = m.nodes.filter(function (n) { return n.half === other(t); });
+        if (enemy.length && enemy.every(function (n) { return m.detonatedOn[t][n.id]; })) addVP(m, t, 2, 'Charges detonated on every enemy node');
+      });
+    } else if (m.type === 'vipEscort') {
+      var v = null;
+      units.forEach(function (x) { if (x.vip) v = x; });
+      if (v) { m.vip.x = v.x; m.vip.y = v.y; if (v.down) m.vip.down = true; }
+      checkVip(m, state);
+      if (!m.vip.down && !m.vip.arrived && m.vip.x > m.vip.lastX) addVP(m, 1, 1, 'Envoy advanced');
+      m.vip.lastX = m.vip.x;
+      if (last && !m.vip.arrived && !m.vip.down) {
+        var short = Math.floor(Math.max(0, (state.width || 16) - 3 - m.vip.x) / 4);
+        if (short > 0) addVP(m, 2, short, 'Envoy held short of the extraction zone');
+      }
+    } else if (m.type === 'dataRecovery') {
+      m.cores.forEach(function (k) {
+        if (k.carrier === null) return;
+        var cu = unitById(state, k.carrier);
+        if (!cu || cu.down) return;
+        addVP(m, teamOf(cu), 1, 'Data core ' + (k.id + 1) + ' held');
+        if (inZone(state, teamOf(cu), cu)) addVP(m, teamOf(cu), 1, 'Data core ' + (k.id + 1) + ' secured');
+      });
+    } else if (m.type === 'kingOfTheHill') {
+      c = controller(units, m.hill, 2);
+      if (c === 0) m.streak = { team: 0, n: 0 };
+      else {
+        if (m.streak.team === c) m.streak.n++; else m.streak = { team: c, n: 1 };
+        if (r >= 2) {
+          var bonus = Math.min(3, m.streak.n - 1);
+          addVP(m, c, 2 + bonus, bonus ? 'Hill held (streak +' + bonus + ')' : 'Hill held');
+        }
+      }
+    }
+    var finished = m.finished || last;
+    var a1 = standing(units, 1).length, a2 = standing(units, 2).length;
+    if (units.length && (a1 === 0 || a2 === 0)) finished = true;
+    var winner = 0;
+    if (finished) {
+      if (m.vp[1] > m.vp[2]) winner = 1; else if (m.vp[2] > m.vp[1]) winner = 2;
+      else if (a1 > a2) winner = 1; else if (a2 > a1) winner = 2;
+    }
+    return { vp: { 1: m.vp[1], 2: m.vp[2] }, gained: { 1: m.vp[1] - before[1], 2: m.vp[2] - before[2] },
+             notes: m.log.slice(logStart), finished: finished, winner: winner };
+  }
+
+  // =====================================================================
+  // 3. CAMPAIGN: Operation Ember
+  // =====================================================================
+  // mission = a core mission id (playable today) ; featured = the content2 mission
+  // whose rules fit the story best, to switch to once the new hooks exist.
+  var CAMPAIGN = {
+    id: 'operation-ember',
+    name: 'Operation Ember',
+    unlock: 'Available from the start, or after Operation Lantern is complete (builder\'s choice).',
+    summary: 'Weeks after the Star-Gate fell silent, a distress signal comes out of the Ember Reach. Someone is lighting the old relay chain again, one station at a time.',
+    boss: { name: 'Castellan Orun Vey', title: 'Castellan of the Ember Reach', faction: 'enemy leader (the opposing faction\'s Leader, upgraded)',
+            stats: 'Final mission only: +6 max HP, armor 1 better, +1 ranged die, +1 melee die, and 1 extra CP at the start of each Turning Point.',
+            note: 'If the core later adds the third faction, Vey can lead it instead.' },
+    missions: [
+      { name: 'Ashfall', mission: 'capture', featured: 'c2-extraction', map: 'ashen-district', diff: 'easy',
+        brief: 'A survey team went silent in the Ashen District. Their last transmission came from the central plaza. Move in, secure the beacons and find out who else is listening.',
+        debriefWin: 'The plaza is ours. The survey team is gone, but their recorder survived. It holds a single word, repeated: Ember.',
+        debriefLoss: 'We were pushed out of the district. The recorder was recovered by a scout on the way out. The word on it is Ember.' },
+      { name: 'The Greywater Crossing', mission: 'capture', featured: 'c2-vip-escort', map: 'greywater-span', diff: 'easy',
+        brief: 'The only road east crosses the Greywater flood channel. Enemy spotters hold the far bank. Take the spans and keep the road open.',
+        debriefWin: 'The spans are secure. On the far bank we found fresh tracks from heavy transports, all heading toward the refinery.',
+        debriefLoss: 'The crossing cost us dearly, and the enemy withdrew in good order. Their transports are still heading for the refinery.' },
+      { name: 'Cinder and Steel', mission: 'uplink', featured: 'c2-sabotage', map: 'cinder-refinery', diff: 'normal',
+        brief: 'The Cinder Refinery is running again, feeding fuel to someone\'s war effort. Its control uplinks will tell us who is buying. Take them.',
+        debriefWin: 'The uplinks name the buyer: the Castellan of the Ember Reach, Orun Vey. He is rebuilding the relay chain that once controlled the gates.',
+        debriefLoss: 'We lost the uplink room, but not before a partial download. The name in the records is Orun Vey.' },
+      { name: 'No One Left Behind', mission: 'artifact', featured: 'c2-extraction', map: 'downed-lancer', diff: 'normal',
+        brief: 'Our courier ship, the Lancer, was shot down over the flats. One crew member is still transmitting. Reach the wreck and bring the Star Core, and our crew member, home.',
+        debriefWin: 'The crew member is safe and the Star Core is in our hands. The courier carried Vey\'s relay schedule. We know where he strikes next.',
+        debriefLoss: 'The wreck is in enemy hands. The crew member was pulled out by a recovery team under fire, without the Star Core.' },
+      { name: 'The Saltmarsh Line', mission: 'koth', featured: 'c2-hold-the-line', map: 'saltmarsh-line', diff: 'normal',
+        brief: 'Vey\'s forward companies are massing beyond the old siege works. Hold the central redoubt until our reinforcements arrive.',
+        debriefWin: 'The line held. Vey\'s companies fell back toward the orbital relay, and our reinforcements are on the field.',
+        debriefLoss: 'The redoubt changed hands twice before nightfall. We pulled back, but Vey paid for every metre of mud.' },
+      { name: 'Deepwell', mission: 'terminals', featured: 'c2-data-recovery', map: 'deepwell-vault', diff: 'hard',
+        brief: 'Beneath the old capital, the Deepwell Vault holds the gate ciphers Vey needs. Download what we can and deny him the rest.',
+        debriefWin: 'The ciphers are ours. Vey cannot open the gates, but he can still fire the relay. The Halo Relay is his last stronghold.',
+        debriefLoss: 'Vey\'s agents left with part of the archive. We still hold enough of the cipher to slow him. The Halo Relay is next.' },
+      { name: 'The Castellan', mission: 'capture', featured: 'c2-king-of-the-hill', map: 'halo-relay', diff: 'hard', boss: true,
+        brief: 'Final operation. Castellan Orun Vey commands the Halo Relay in person. Take the array, silence the relay chain and end Operation Ember.',
+        debriefWin: 'The relay is silent and Vey is in custody. The Ember Reach is quiet for the first time in a generation. Operation Ember is complete.',
+        debriefLoss: 'The array held. Vey still commands the relay chain, and the Ember Reach waits for another attempt.' }
+    ]
+  };
+
+  // =====================================================================
+  // 4. CODEX
+  // =====================================================================
+  var CODEX = [
+    { id: 'fac-lumen', category: 'faction', title: 'Lumen Guard', text: 'The Lumen Guard are the sworn wardens of the Star-Gates. They fight in disciplined pairs, cover each other\'s angles and rarely waste a shot. Their doctrine is simple: hold the line, keep the gates open, bring everyone home.' },
+    { id: 'fac-rustclaw', category: 'faction', title: 'Rustclaw Clan', text: 'The Rustclaw Clan began as salvage crews working the wreck fields beyond the Reach. Years of hard living made them tough, practical and dangerous up close. Their armor is patched plate, and their loyalty is to the clan first.' },
+    { id: 'fac-ember', category: 'faction', title: 'The Ember Reach', text: 'A frontier sector of burned plains, refinery towns and old siege works. After the Star-Gate fell silent, the Reach became a contested corridor between the Guard and the Clan, and a place where ambitious commanders could build power.' },
+    { id: 'op-vela', category: 'operative', title: 'Captain Vela', text: 'Vela commands with a calm voice and a clear plan. She reads a battlefield quickly and keeps her squad moving together. Her Inspire order steadies a nearby operative before a difficult shot.' },
+    { id: 'op-bruno', category: 'operative', title: 'Gunner Bruno', text: 'Bruno carries the repeater cannon and anchors the Guard\'s firing line. His suppressive bursts keep enemy heads down while the rest of the squad advances.' },
+    { id: 'op-sable', category: 'operative', title: 'Marksman Sable', text: 'Sable prefers a still position and a long sightline. When she has not moved, her longshot rifle is at its most accurate, and few targets survive a clean hit.' },
+    { id: 'op-hale', category: 'operative', title: 'Medic Hale', text: 'Hale keeps the squad standing. He moves between cover with a carbine in hand and a medkit at his side, patching up wounded operatives before they fall.' },
+    { id: 'op-wren', category: 'operative', title: 'Scout Wren', text: 'Wren is the fastest operative in the Guard. She slips through gaps in the enemy line, takes forward objectives and is gone before the defenders can react.' },
+    { id: 'op-rook', category: 'operative', title: 'Vanguard Rook', text: 'Rook leads from the front with a heavy shield. He closes the distance under fire and breaks enemy positions in close combat.' },
+    { id: 'op-korrag', category: 'operative', title: 'Warchief Korrag', text: 'Korrag leads the Rustclaw Clan with a shock hammer and a voice that carries across the field. His war cry drives nearby clan fighters forward.' },
+    { id: 'op-vask', category: 'operative', title: 'Gunner Vask', text: 'Vask hauls a rotary gun built from salvaged parts. It is loud, heavy and relentless, and Vask rarely lets a misfire slow him down.' },
+    { id: 'op-hesk', category: 'operative', title: 'Marksman Hesk', text: 'Hesk hunts from high ground. From a perch above the field, he finds angles that ignore most cover.' },
+    { id: 'op-ryl', category: 'operative', title: 'Mender Ryl', text: 'Ryl keeps the clan\'s gear working and builds barricades in the middle of a fight. A good barricade can turn an open lane into a safe one.' },
+    { id: 'op-teeg', category: 'operative', title: 'Outrider Teeg', text: 'Teeg rides ahead of the clan and strikes from hiding. He is quick with twin blades and prefers an ambush to a fair fight.' },
+    { id: 'op-drom', category: 'operative', title: 'Breaker Drom', text: 'Drom is built for breaching. His claw tears through barricades and doors, and once he charges, very little slows him down.' },
+    { id: 'boss-vey', category: 'character', title: 'Castellan Orun Vey', text: 'Vey was once a garrison commander of the relay chain. When the gates went silent, he kept his garrison together and began rebuilding the chain under his own command. He is patient, methodical and convinced that only he can keep the Reach in order.' },
+    { id: 'loc-ashen', category: 'location', title: 'Ashen District', text: 'A residential quarter burned during the first fighting over the Reach. Its collapsed blocks make a maze of alleys, and its raised plaza is the best vantage point for kilometres.' },
+    { id: 'loc-greywater', category: 'location', title: 'Greywater Span', text: 'A causeway over the Greywater flood channel, broken into three spans. Every army that moves east must cross it, and every army that holds it can tax or stop the others.' },
+    { id: 'loc-halo', category: 'location', title: 'Halo Relay', text: 'An orbital relay station whose great dish once linked the gates of the sector. Whoever controls the Halo Relay can send orders, or silence, across the Reach.' },
+    { id: 'gear-starcore', category: 'wargear', title: 'Star Core', text: 'A compact power cell used by courier ships and gate machinery. Star Cores are valuable, heavily shielded and worth recovering even from a wreck.' },
+    { id: 'gear-charge', category: 'wargear', title: 'Demolition Charge', text: 'A shaped breaching charge carried by both sides. Planted on a supply node, it detonates at the end of the following turning point unless an enemy defuses it.' },
+    { id: 'gear-datacore', category: 'wargear', title: 'Data Core', text: 'A sealed storage cylinder holding part of a cipher or archive. Data cores are light enough to carry at a run, and valuable enough to fight over.' }
+  ];
+
+  // =====================================================================
+  // 5. REGISTRATION
+  // =====================================================================
+  var registered = false;
+  // Chain this pack's mission hooks into window.SkirmishMissions (idempotent).
+  function installIntoMissionsPack(SM) {
+    if (SM.__content2) return;
+    var oCreate = SM.createMissionState, oEvent = SM.onEvent, oScore = SM.scoreRound;
+    SM.createMissionState = function (id, st) { return getMission(id) ? createMissionState(id, st) : oCreate.apply(this, arguments); };
+    SM.onEvent = function (id) { return getMission(id) ? onEvent.apply(null, arguments) : oEvent.apply(this, arguments); };
+    SM.scoreRound = function (id) { return getMission(id) ? scoreRound.apply(null, arguments) : oScore.apply(this, arguments); };
+    SM.__content2 = true;
+  }
+
+  /**
+   * register(core) - add this pack to the core data. Safe to call more than once.
+   * core may be:
+   *   - omitted: uses globalThis
+   *   - { MAPS, MISSIONS, CAMPAIGN, ... }: the core's data objects
+   *   - a getter function returning that object
+   * Returns a report { maps:[ids], missions:[ids], fallbackMissions:[ids], campaign:id, codex:n, warnings:[] }.
+   */
+  function register(core) {
+    if (typeof core === 'function') core = core();
+    core = core || root;
+    var rep = { maps: [], missions: [], fullMissions: [], fallbackMissions: [], campaign: null, codex: 0, warnings: [], alreadyRegistered: registered };
+
+    // Maps -> core MAPS array, in core format (rows + points).
+    if (Array.isArray(core.MAPS)) {
+      MAPS.forEach(function (m) {
+        if (core.MAPS.some(function (x) { return x.id === m.id; })) return;
+        var c = toCoreFormat(m);
+        core.MAPS.push({ id: c.id, name: c.name, theme: c.theme, flavor: c.flavor, layout: m.layout, rows: c.rows, points: c.points, pack: 'content2' });
+        rep.maps.push(m.id);
+      });
+    } else rep.warnings.push('core.MAPS array not found; maps not added');
+
+    // Missions -> core MISSIONS object.
+    //  - If window.SkirmishMissions exists (core v0.5+ missions-pack adapter), each mission is
+    //    registered with pack: <its id>, and this pack's hooks are chained into SkirmishMissions,
+    //    so the full new rules run.
+    //  - Otherwise the closest existing core mission is registered under the new id (fallback),
+    //    so the mission is playable right away with similar rules.
+    if (core.MISSIONS && typeof core.MISSIONS === 'object') {
+      var SM = core.SkirmishMissions || root.SkirmishMissions;
+      var usePack = !!(SM && SM.createMissionState && SM.onEvent && SM.scoreRound);
+      if (usePack) installIntoMissionsPack(SM);
+      MISSIONS.forEach(function (M) {
+        if (core.MISSIONS[M.id]) return;
+        var entry, how = M.description + ' ' + M.scoring.rules.join(' ');
+        if (usePack) {
+          var base = { extraction: 'artifact', holdLine: 'capture', sabotage: 'terminals', vipEscort: 'capture', dataRecovery: 'terminals', kingOfTheHill: 'capture' }[M.objectiveType];
+          entry = { id: M.id, base: base, pack: M.id, name: M.name, koVP: 0, goal: M.howToWin, how: how,
+                    rounds: Math.min(M.rounds, RULES_ROUNDS), content2: M, fallback: false };
+          if (M.objectiveType === 'holdLine' || M.objectiveType === 'kingOfTheHill' || M.objectiveType === 'vipEscort') { entry.ownPoints = true; entry.points = []; }
+          rep.fullMissions.push(M.id);
+        } else {
+          var alias = { 'capture-flag': 'flag', 'escort-vip': 'escort', 'last-stand': 'laststand' };
+          var fbId = M.packFallback ? (alias[M.packFallback] || M.packFallback) : M.fallback;
+          if (!core.MISSIONS[fbId]) fbId = M.fallback;
+          if (!core.MISSIONS[fbId]) fbId = core.MISSIONS[M.core.base] ? M.core.base : 'capture';
+          var fb = core.MISSIONS[fbId] || {};
+          entry = Object.assign({}, fb, { id: M.id, base: fb.base || fbId, name: M.name, goal: fb.goal || M.howToWin, how: fb.how || how, content2: M, fallback: fbId });
+          if (fb.pack) entry.base = fb.base || 'capture';
+          rep.fallbackMissions.push(M.id);
+        }
+        core.MISSIONS[M.id] = entry;
+        rep.missions.push(M.id);
+      });
+      rep.missionMode = usePack ? 'full (SkirmishMissions adapter)' : 'fallback';
+    } else rep.warnings.push('core.MISSIONS object not found; missions not added');
+
+    // Campaigns -> core.CAMPAIGNS list (Operation Lantern stays the default CAMPAIGN).
+    var campaigns = core.CAMPAIGNS;
+    if (!Array.isArray(campaigns)) { campaigns = []; if (core.CAMPAIGN) campaigns.push(core.CAMPAIGN); core.CAMPAIGNS = campaigns; }
+    if (!campaigns.some(function (c) { return c && (c.id === CAMPAIGN.id || c.name === CAMPAIGN.name); })) campaigns.push(CAMPAIGN);
+    rep.campaign = CAMPAIGN.id;
+
+    // Codex -> core.CODEX list.
+    if (!Array.isArray(core.CODEX)) core.CODEX = [];
+    CODEX.forEach(function (e) { if (!core.CODEX.some(function (x) { return x.id === e.id; })) { core.CODEX.push(e); rep.codex++; } });
+
+    registered = true;
+    return rep;
+  }
+
+  var api = {
+    version: VERSION,
+    LEGEND: LEGEND,
+    maps: MAPS,
+    missions: MISSIONS,
+    campaign: CAMPAIGN,
+    codex: CODEX,
+    parse: parse,
+    toCoreFormat: toCoreFormat,
+    getMap: getMap,
+    getMission: getMission,
+    isWalkable: isWalkable,
+    hooks: { createMissionState: createMissionState, onEvent: onEvent, scoreRound: scoreRound, controller: controller },
+    register: register
+  };
+  root.SkirmishContent2 = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : globalThis);
 </script><script>
 /* =====================================================================
    PROJECT SKIRMISH  -  Star-Gate Showdown
@@ -2363,7 +3767,7 @@ root.SkirmishAI = {
    EDIT THE DATA BELOW to tweak the rules without rebuilding anything.
    Distances are in board squares. Dice are six-sided (d6).
    ===================================================================== */
-var VERSION = '0.4.0';
+var VERSION = '0.5.0';
 
 var RULES = {
   rounds: 4,             // Turning Points per match
@@ -2471,16 +3875,16 @@ var FACTIONS = {
 // Missions. Points are board coordinates (a square spans x..x+1). Terminals are squares.
 var MISSIONS = {
   capture: { id: 'capture', name: 'Capture Points', koVP: 0,
-    goal: 'Hold the glowing markers!',
+    goal: 'Seize and hold the objective markers.',
     how: 'End of each Turning Point: 1 VP for each marker you control (more of your operatives within 1.5 squares than the enemy).',
     points: [[8, 6], [5, 3], [11, 9]] },
   terminals: { id: 'terminals', name: 'Terminals', koVP: 0,
-    goal: 'Switch the terminals to your color!',
+    goal: 'Take control of the terminals.',
     how: 'Interact (1 AP) next to a terminal to switch it to your color. End of each Turning Point: 1 VP per terminal you own.',
     terminals: [[5, 1], [10, 10], [6, 7], [9, 4]] },
   artifact: { id: 'artifact', name: 'Star Core Run', koVP: 1,
-    goal: 'Grab the Star Core and bring it home!',
-    how: 'Interact (1 AP) next to the Star Core to grab it. End of Turning Points 2-4: carrying team gets 2 VP, +2 more if the carrier is in its home zone. Each enemy knocked out = 1 VP.',
+    goal: 'Recover the Star Core and bring it home.',
+    how: 'Interact (1 AP) next to the Star Core to grab it. End of Turning Points 2-4: carrying team gets 2 VP, +2 more if the carrier is in its home zone. Each enemy put out of action = 1 VP.',
     artifact: [8, 6] }
 };
 
@@ -2497,6 +3901,30 @@ MISSIONS.uplink = { id: 'uplink', base: 'terminals', name: 'Uplink', koVP: 0, fi
   goal: 'Hack the uplinks before the enemy does.',
   how: 'The first time your team switches a terminal you score 2 VP at once. End of each Turning Point: 1 VP per terminal you own.',
   terminals: [[4, 2], [11, 9], [7, 9], [8, 2]] };
+// v0.5: missions from the missions pack (scored by window.SkirmishMissions). base = which core rules the AI reads.
+MISSIONS.flag = { id: 'flag', base: 'artifact', pack: 'capture-flag', name: 'Seize the Standard', koVP: 0,
+  goal: 'Take the enemy standard and carry it home.',
+  how: 'Each team guards a standard in its deployment zone. Interact next to the enemy standard to take it, then carry it into your own zone while your standard is still home: 3 VP. +1 VP at the end of each Turning Point you hold it. Two captures end the mission. Interact next to your own dropped standard to return it.' };
+MISSIONS.escort = { id: 'escort', base: 'capture', pack: 'escort-vip', name: 'Escort the Envoy', koVP: 0, ownPoints: true, controlRange: 2.2,
+  goal: 'Get the envoy across the kill zone.',
+  how: 'Your sixth operative is replaced by an unarmed envoy (10 HP, move 3). Walk it into the enemy deployment zone: +4 VP and the mission ends. +1 VP each Turning Point it stands. The enemy scores 2 VP if the envoy is put out of action, plus 1 VP for every 4 columns it is short of the exit.',
+  points: [[14.5, 3.5], [14.5, 8.5]] };
+MISSIONS.sabotage = { id: 'sabotage', base: 'terminals', pack: 'sabotage', name: 'Sabotage', koVP: 0,
+  goal: 'Plant demolition charges on the enemy targets.',
+  how: 'Interact next to a target on the enemy half (or the centre) to plant a charge. Each charge still in place at the end of a Turning Point scores 2 VP. Interact next to an enemy charge on your half, with no enemy beside it, to defuse it. +1 VP at the end if you charged every enemy target.' };
+MISSIONS.rescue = { id: 'rescue', base: 'terminals', pack: 'rescue', name: 'Prisoner Recovery', koVP: 0,
+  goal: 'Free the captured personnel.',
+  how: 'Captured personnel are held in cells at each objective. Interact next to a cell with no enemy beside it to free them: 2 VP each. +2 VP at the end for freeing more than half. The mission ends when every cell is open.' };
+MISSIONS.recon = { id: 'recon', base: 'terminals', pack: 'recon', name: 'Recon Sweep', koVP: 0,
+  goal: 'Scan the beacons and hold them.',
+  how: 'Interact next to a beacon to scan it. First scan: 2 VP; scanning one the enemy already scanned: 1 VP. +1 VP at the end of each Turning Point for each scanned beacon you control. A Scout doing the scan earns +1 VP.' };
+MISSIONS.laststand = { id: 'laststand', base: 'capture', pack: 'last-stand', name: 'Last Stand', koVP: 0, ownPoints: true, controlRange: 2.2,
+  goal: 'Storm the central position.',
+  how: 'The enemy holds the central position. From Turning Point 2, at the end of each TP: you score 2 VP if you control it (more operatives within 2 squares), the enemy scores 1 VP if they do. Control it two Turning Points in a row and you win at once.',
+  points: [[8.5, 6.5]] };
+var ENVOY = { id: 'envoy', role: 'Envoy', icon: 'plus', name: 'Envoy Maren', hp: 10, move: 3, aim: 6, fight: 6, armor: 4, ranged: null,
+  melee: { name: 'Unarmed', dice: 1, dmg: [1, 1] }, ability: { id: 'courier', name: 'Courier', passive: true, text: 'Cannot shoot. Escort the envoy into the enemy deployment zone.' } };
+
 // Battlefields: the LEFT half (8 columns x 12 rows). The right half is the same, turned around, so it is fair.
 // . open   c crate (light cover)   # wall (heavy cover, blocks sight)   h high ground   r rubble (slow)   D door (blocks sight, opens when you walk through)
 var MAPS = [
@@ -2575,7 +4003,7 @@ function cheb(ax, ay, bx, by) { return Math.max(Math.abs(ax - bx), Math.abs(ay -
 function shuffle(a, r) { for (var i = a.length - 1; i > 0; i--) { var j = Math.floor((r || rng)() * (i + 1)); var t = a[i]; a[i] = a[j]; a[j] = t; } return a; }
 
 /* ---------- settings ---------- */
-var settings = { mute: false, music: true, tips: true, faction: 'lumenGuard', diff: 'normal', mission: 'capture', map: 'scrapyard' };
+var settings = { mute: false, music: true, planMode: true, realDice: false, realDiceAI: false, sfx: 'field', coopPad: true, tips: true, faction: 'lumenGuard', diff: 'normal', mission: 'capture', map: 'scrapyard' };
 var SKEY = 'projectSkirmishSettings1';
 function loadSettings() { if (!useStorage) return; try { var s = JSON.parse(localStorage.getItem(SKEY) || 'null'); if (s) for (var k in s) if (k in settings) settings[k] = s[k]; } catch (e) {} }
 function saveSettings() { if (!useStorage) return; try { localStorage.setItem(SKEY, JSON.stringify(settings)); } catch (e) {} }
@@ -2740,6 +4168,7 @@ function startMatch(cfg) {
   if (M.artifact) G.artifact = { x: M.artifact[0], y: M.artifact[1], carrier: null };
   for (var s = 0; s < 2; s++) {
     var defs = FACTIONS[G.sides[s].faction].operatives;
+    if (s === 0 && (MISSIONS[variant].pack === 'escort-vip' || MISSIONS[variant].pack === 'c2-vip-escort')) defs = defs.slice(0, 5).concat([ENVOY]);
     var rows = shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9, 10].slice(), mrand);
     defs.forEach(function (d, i) {
       var u = newUnit(d, s, i);
@@ -2748,10 +4177,11 @@ function startMatch(cfg) {
       var tries = 0; while ((isBlockMove(G.grid[y][x]) || unitAt(x, y)) && tries < 40) { y = (y + 1) % GH; if (++tries % GH === 0) x += s === 0 ? 1 : -1; }
       u.x = x; u.y = y; u.px = x; u.py = y;
       if (cfg.mode === 'coop' && s === 0) u.owner = (i % 2) + 1;
+      if (d.id === 'envoy') u.vip = true;
       G.units.push(u);
     });
   }
-  applyCampaignToUnits();
+  applyTutorial(); packSetup(); applyCampaignToUnits();
   S.screen = 'game'; S.pause = false; startMusic();
   addLog('Battle start! Mission: ' + M.name + '. ' + M.goal, '#ffd76a');
   addLog('Battlefield: ' + mapDef.name + '.', '#cfd8dc');
@@ -2773,7 +4203,7 @@ async function runTurningPoint(tok) {
   G.phase = 'busy';
   banner('TURNING POINT ' + G.tp + ' of ' + RULES.rounds, 'Roll for initiative!', '#ffd76a', 1500); SFX.turn();
   await sleep(900); if (!alive2(tok)) return;
-  var a, b; do { a = d6(); b = d6(); } while (a === b);
+  var ab = await rollInitiative(tok); if (!ab || !alive2(tok)) return; var a = ab[0], b = ab[1];
   G.tray = { kind: 'init', title: 'Initiative roll', t: clock, rows: [
     { label: faction(0).short, col: faction(0).color, dice: [{ v: a, res: a > b ? 'crit' : 'miss' }] },
     { label: faction(1).short, col: faction(1).color, dice: [{ v: b, res: b > a ? 'crit' : 'miss' }] }], note: '' };
@@ -2796,7 +4226,9 @@ async function nextActivation(tok) {
   G.turn = side; G.active = null; G.amode = 'auto'; G.target = null; G.preview = null;
   if (G.sides[side].human && !S.autopilot) {
     G.phase = 'pick';
-    if (G.cfg.mode === 'coop') {
+    if (coopSplit()) {
+      banner('YOUR TEAM', 'P1 (mouse/keys) or P2 (controller): activate one of your operatives', PAL.brass, 1000);
+    } else if (G.cfg.mode === 'coop') {
       var mine = readyUnits(side).filter(function (u) { return u.owner === G.coopNext; });
       if (!mine.length) G.coopNext = G.coopNext === 1 ? 2 : 1;
       banner('Player ' + G.coopNext + ': pick an operative', '', G.coopNext === 1 ? '#7fd8ff' : '#ffb3e6', 1000);
@@ -2817,7 +4249,7 @@ async function nextActivation(tok) {
 }
 function selectableByPlayer(u) {
   if (!G || u.down || !u.ready || u.side !== G.turn || !G.sides[u.side].human) return false;
-  if (G.cfg.mode === 'coop' && u.owner !== G.coopNext) return false;
+  if (G.cfg.mode === 'coop') { if (coopSplit()) { if (u.owner !== (S.inputPlayer || 1)) return false; } else if (u.owner !== G.coopNext) return false; }
   return true;
 }
 function beginActivation(u) {
@@ -2833,6 +4265,7 @@ function finishActivation(tok) {
   if (G.cfg.mode === 'coop' && u && u.side === 0 && G.sides[0].human) G.coopNext = u.owner === 1 ? 2 : 1;
   G.active = null; G.sel = null; G.amode = 'auto'; G.target = null; G.preview = null;
   if (checkElimination()) return;
+  if (G.pm && G.pm.st.mission.finished && !G.over) { endGame('mission'); return; }
   G.turn = u ? 1 - u.side : 1 - G.turn;
   nextActivation(tok);
 }
@@ -2846,10 +4279,11 @@ async function endTurningPoint(tok) {
   if (!alive2(tok)) return;
   G.phase = 'busy';
   G.units.forEach(function (u) { u.st.watch = false; });
-  var lines = scoreMission();
+  var lines = G.pm ? packScore() : scoreMission();
   banner('END OF TURNING POINT ' + G.tp, lines.join('  '), '#9be27a', 1800);
   SFX.score();
   await sleep(1900); if (!alive2(tok)) return;
+  if (G.pm && G.pmFinished && !G.over) { endGame('mission'); return; }
   runTurningPoint(tok);
 }
 function ctrlRange() { return MISSIONS[G.variant].controlRange || RULES.controlRange; }
@@ -3029,8 +4463,10 @@ function meleeParams(att, def, o) {
 }
 function rollRanged(p, r) {
   var dice = [];
-  for (var i = 0; i < p.dice; i++) { var v = d6(r), rr = false; if (p.rerollOnes && v === 1) { v = d6(r); rr = true; } dice.push({ v: v, rr: rr }); }
-  if (p.rerollMiss) { for (var j = 0; j < dice.length; j++) if (dice[j].v < p.need && dice[j].v < p.critOn) { dice[j].v = d6(r); dice[j].rr = true; break; } }
+  ROLLTAG = { id: 'attack', who: 'att', count: p.dice, need: p.need, crit: p.critOn };
+  for (var i = 0; i < p.dice; i++) dice.push({ v: d6(r), rr: false });
+  if (p.rerollOnes) { var ones = dice.filter(function (d) { return d.v === 1; }); if (ones.length) { ROLLTAG = { id: 'reroll1', who: 'att', count: ones.length, need: p.need, crit: p.critOn }; ones.forEach(function (d) { d.v = d6(r); d.rr = true; }); } }
+  if (p.rerollMiss) { for (var j = 0; j < dice.length; j++) if (dice[j].v < p.need && dice[j].v < p.critOn && !dice[j].rr) { ROLLTAG = { id: 'rerollMiss', who: 'att', count: 1, need: p.need, crit: p.critOn }; dice[j].v = d6(r); dice[j].rr = true; break; } }
   var crits = 0, norms = 0;
   dice.forEach(function (d) { if (d.v >= p.critOn) { d.res = 'crit'; crits++; } else if (d.v >= p.need) { d.res = 'hit'; norms++; } else d.res = 'miss'; });
   var notes = [];
@@ -3039,6 +4475,7 @@ function rollRanged(p, r) {
   if (C && C.removeHits) { var rm = C.removeHits; for (var k = dice.length - 1; k >= 0 && rm > 0; k--) if (dice[k].res === 'hit') { dice[k].res = 'cancel'; norms--; rm--; } if (rm < C.removeHits) notes.push('heavy cover stopped 1 hit'); }
   var arm = [], auto = C ? C.autoBlock : 0, cb = 0, nb = auto;
   for (var a = 0; a < auto; a++) arm.push({ v: 0, res: 'auto' });
+  ROLLTAG = { id: 'armor', who: 'def', count: p.armorDice - auto, need: p.armorNeed, crit: 6 };
   for (var b = 0; b < p.armorDice - auto; b++) { var av = d6(r); var ad = { v: av }; if (av === 6) { ad.res = 'crit'; cb++; } else if (av >= p.armorNeed) { ad.res = 'block'; nb++; } else ad.res = 'miss'; arm.push(ad); }
   var res = blockHits(crits, norms, cb, nb);
   var dmg = res.n * p.dmg[0] + res.c * p.dmg[1];
@@ -3056,7 +4493,10 @@ function blockHits(crits, norms, cb, nb) {
 }
 function rollMelee(p, r) {
   function roll(n, need) { var d = [], c = 0, h = 0; for (var i = 0; i < n; i++) { var v = d6(r), res = v === 6 ? 'crit' : v >= need ? 'hit' : 'miss'; if (res === 'crit') c++; else if (res === 'hit') h++; d.push({ v: v, res: res }); } return { d: d, c: c, h: h }; }
-  var A = roll(p.dice, p.need), D = roll(p.ddice, p.dneed);
+  ROLLTAG = { id: 'attack', who: 'att', count: p.dice, need: p.need, crit: 6 };
+  var A = roll(p.dice, p.need);
+  ROLLTAG = { id: 'defense', who: 'def', count: p.ddice, need: p.dneed, crit: 6 };
+  var D = roll(p.ddice, p.dneed);
   var ac = A.c, ah = A.h, dc = D.c, dh = D.h, blocks = 0;
   var u = Math.min(dc, ac); ac -= u; dc -= u; blocks += u;
   u = Math.min(dc, ah); ah -= u; dc -= u; blocks += u;
@@ -3096,7 +4536,9 @@ function adjacentEnemies(u, x, y) { if (x === undefined) { x = u.x; y = u.y; } r
 function shootTargets(u, x, y, o) { if (x === undefined) { x = u.x; y = u.y; } if (!u.d.ranged) return []; return enemiesOf(u).filter(function (e) { return shotCheck(u, x, y, e).ok; }); }
 function interactOptions(u, x, y) {
   if (x === undefined) { x = u.x; y = u.y; }
+  if (G.pm) packSync(u.side);
   var out = [];
+  if (G.pm && G.pm.id === 'capture-flag') { var mf = G.pm.st.mission.flags[u.side + 1]; if (!mf.atHome && mf.carrier === null && cheb(mf.x, mf.y, x, y) <= 1) out.push({ kind: 'flagReturn', x: mf.x, y: mf.y }); }
   G.terminals.forEach(function (t) { if (cheb(t.x, t.y, x, y) <= 1 && t.owner !== u.side) out.push({ kind: 'terminal', t: t, x: t.x, y: t.y }); });
   var A = G.artifact; if (A && !A.carrier && Math.hypot(x + 0.5 - A.x, y + 0.5 - A.y) <= 1.3) out.push({ kind: 'artifact', x: Math.floor(A.x), y: Math.floor(A.y) });
   for (var dx = -1; dx <= 1; dx++) for (var dy = -1; dy <= 1; dy++) {
@@ -3154,7 +4596,7 @@ function canDo(u, id) {
     case 'interact':
       if (u.used.interact) return { ok: false, why: 'Already interacted this activation.' };
       if ((n = needAp())) return { ok: false, why: n };
-      if (!interactOptions(u).length) return { ok: false, why: 'Nothing to use next to you (terminals, the Star Core or doors).' };
+      if (!interactOptions(u).length) return { ok: false, why: 'Nothing to use next to you (objectives, terminals or doors).' };
       return { ok: true };
     case 'order':
       if (u.ap < RULES.ap || Object.keys(u.used).length) return { ok: false, why: 'Orders can only change before your first action.' };
@@ -3186,9 +4628,10 @@ async function doMove(u, x, y, dash, tok) {
     var nx = path[i][0], ny = path[i][1];
     if (tileAt(nx, ny) === 'D') { G.grid[ny][nx] = 'd'; addLog(u.name + ' opens a door.', '#b0bec5'); SFX.build(); }
     var sx = u.x, sy = u.y; u.x = nx; u.y = ny;
-    var t0 = clock, dur = 130;
-    while (clock - t0 < dur) { var f = (clock - t0) / dur; u.px = sx + (nx - sx) * f; u.py = sy + (ny - sy) * f; await sleep(16); if (!alive2(tok)) return false; }
-    u.px = nx; u.py = ny; SFX.step();
+    var t0 = clock, dur = 150;
+    while (clock - t0 < dur) { var f = (clock - t0) / dur, e = f < 0.5 ? 2 * f * f : 1 - 2 * (1 - f) * (1 - f); u.px = sx + (nx - sx) * e; u.py = sy + (ny - sy) * e; u.hop = Math.sin(f * Math.PI) * 4; await sleep(16); if (!alive2(tok)) return false; }
+    u.px = nx; u.py = ny; u.hop = 0; SFX.step();
+    if (G.pm) { if (u.vip) packEvent('vipMoved', u, { x: nx, y: ny }); else packEvent('move', u); }
     if (G.artifact && G.artifact.carrier === u) { G.artifact.x = nx + 0.5; G.artifact.y = ny + 0.5; }
     // Watch reactions
     var watchers = enemiesOf(u).filter(function (w) { return w.st.watch; });
@@ -3212,13 +4655,14 @@ function spendAttackBuffs(u) { u.st.inspired = 0; u.st.focus = false; }
 async function resolveShot(att, def, o, tok) {
   o = o || {};
   var p = rangedParams(att, att.x, att.y, def, def.x, def.y, o);
-  var r = rollRanged(p);
+  var r = await realRoll('shoot', p, att, def, tok); if (!alive2(tok)) return;
   att.stats.shots++;
   G.shotLine = { a: att, d: def, t: clock, cover: p.cover };
   SFX.shot();
   G.tray = { kind: 'shoot', title: att.name + ' shoots ' + def.name, t: clock, rows: [
     { label: 'Attack (' + p.need + '+)', col: faction(att.side).color, dice: r.att },
     { label: 'Armor (' + p.armorNeed + '+)', col: faction(def.side).color, dice: r.arm }], note: '' };
+  if (r.real) G.tray.t = clock - 1100;
   await sleep(160); SFX.dice();
   await sleep(700); if (!alive2(tok)) return;
   var hits = r.hitsN + r.hitsC;
@@ -3238,7 +4682,7 @@ async function resolveShot(att, def, o, tok) {
 }
 async function resolveFight(att, def, tok) {
   var p = meleeParams(att, def);
-  var r = rollMelee(p);
+  var r = await realRoll('fight', p, att, def, tok); if (!alive2(tok)) return;
   G.tray = { kind: 'fight', title: att.name + ' fights ' + def.name, t: clock, rows: [
     { label: att.name + ' (' + p.need + '+)', col: faction(att.side).color, dice: r.att },
     { label: def.name + ' (' + p.dneed + '+)', col: faction(def.side).color, dice: r.def }], note: '' };
@@ -3269,6 +4713,8 @@ function applyDamage(u, dmg, src, crit) {
   if (crit || dmg >= 5) G.shake = { t: clock, mag: Math.min(10, 3 + dmg) };
   if (u.hp <= 0) {
     u.hp = 0; u.down = true; u.downT = clock; u.ready = false; u.st.watch = false;
+    if (G.pm) packEvent(u.vip ? 'vipDown' : 'down', u);
+    G.shake = { t: clock, mag: 9 };
     if (src) src.stats.kos++;
     G.puffs.push({ x: u.x, y: u.y, t: clock, col: faction(u.side).color });
     SFX.down();
@@ -3283,6 +4729,7 @@ function applyDamage(u, dmg, src, crit) {
 // perform an action (used by both players and the AI). Returns a promise.
 async function perform(u, act, arg, tok) {
   var c = canDo(u, act); if (!c.ok) return false;
+  if (G.tutFlags) G.tutFlags[act] = true;
   G.phase = 'busy';
   var A = u.d.ability;
   if (act === 'move' || act === 'dash') { await doMove(u, arg.x, arg.y, act === 'dash', tok); }
@@ -3300,7 +4747,8 @@ async function perform(u, act, arg, tok) {
   else if (act === 'interact') {
     u.ap--; u.used.interact = true;
     var o = arg || interactOptions(u)[0];
-    if (o.kind === 'terminal') { o.t.owner = u.side; SFX.score(); var MV = MISSIONS[G.variant]; if (MV.firstVP && !o.t.first[u.side]) { o.t.first[u.side] = true; G.sides[u.side].vp += MV.firstVP; floatText(o.x, o.y - 1, '+' + MV.firstVP + ' VP', '#9be27a', true); addLog('Uplink hacked first time: +' + MV.firstVP + ' VP.', '#9be27a'); } floatText(o.x, o.y - 0.5, 'TERMINAL!', faction(u.side).color, true); addLog(u.name + ' switches a terminal to ' + faction(u.side).short + ' color.', faction(u.side).color); }
+    if (G.pm && o.kind !== 'door') packInteract(u, o);
+    else if (o.kind === 'terminal') { o.t.owner = u.side; SFX.score(); var MV = MISSIONS[G.variant]; if (MV.firstVP && !o.t.first[u.side]) { o.t.first[u.side] = true; G.sides[u.side].vp += MV.firstVP; floatText(o.x, o.y - 1, '+' + MV.firstVP + ' VP', '#9be27a', true); addLog('Uplink hacked first time: +' + MV.firstVP + ' VP.', '#9be27a'); } floatText(o.x, o.y - 0.5, 'TERMINAL!', faction(u.side).color, true); addLog(u.name + ' switches a terminal to ' + faction(u.side).short + ' color.', faction(u.side).color); }
     else if (o.kind === 'artifact') { G.artifact.carrier = u; u.carrying = true; G.artifact.x = u.x + 0.5; G.artifact.y = u.y + 0.5; SFX.score(); floatText(u.x, u.y - 0.5, 'GOT THE STAR CORE!', '#e1bee7', true); addLog(u.name + ' grabs the Star Core! (-1 move while carrying)', '#e1bee7'); }
     else if (o.kind === 'door') { G.grid[o.y][o.x] = o.open ? 'D' : 'd'; SFX.build(); addLog(u.name + (o.open ? ' closes' : ' opens') + ' a door.', '#b0bec5'); }
     await sleep(400);
@@ -3461,6 +4909,7 @@ function coreApi() {
   return CORE_API;
 }
 async function aiTakeActivation(side, tok) {
+  if (G.pm) packSync(side);
   var SAI = typeof window !== 'undefined' ? window.SkirmishAI : null;
   if (SAI && SAI.runCoreActivation && settings.aiPack !== false) {
     var before = G.active;
@@ -3554,7 +5003,8 @@ function button(id, x, y, w, h, label, o) {
   rr(x, y, w, h, 9, fill); ctx.restore();
   rr(x + 0.5, y + 0.5, w - 1, h - 1, 9, null, foc ? '#ffd76a' : (o.active ? '#ffd76a' : 'rgba(255,255,255,0.18)'), foc || o.active ? 3 : 1.5);
   var tc = b.enabled ? (o.tcol || '#fff') : '#8a9096';
-  if (o.sub) { text(label, x + w / 2, y + h / 2 - 7, o.size || 15, tc, 'center', true, w - 8); text(o.sub, x + w / 2, y + h / 2 + 11, 11, b.enabled ? '#cfe3ea' : '#7a8086', 'center', false, w - 6); }
+  if (o.sub && o.subSize) { text(label, x + w / 2, y + h / 2 - 14, o.size || 15, tc, 'center', true, w - 8); textWrap(o.sub, x + 14, y + h / 2 + 14, w - 28, o.subSize, '#cfe3ea', o.subSize + 4); }
+  else if (o.sub) { text(label, x + w / 2, y + h / 2 - 7, o.size || 15, tc, 'center', true, w - 8); text(o.sub, x + w / 2, y + h / 2 + 11, 11, b.enabled ? '#cfe3ea' : '#7a8086', 'center', false, w - 6); }
   else text(label, x + w / 2, y + h / 2 + 1, o.size || 16, tc, 'center', true, w - 10);
   if (o.key) { rr(x + 3, y + 3, 13, 12, 3, 'rgba(0,0,0,0.5)'); text(o.key, x + 9.5, y + 9.5, 9, '#c9a45c', 'center', true); }
   if (hov && b.enabled) S.hoverBtn = b; if (hov && !b.enabled) S.hoverBtn = b;
@@ -3589,7 +5039,7 @@ function drawBoard() {
     if (t === 'h') { ctx.fillStyle = 'rgba(0,0,0,0.35)'; ctx.fillRect(px2 + 3, py2 + 5, TS, TS); ctx.fillStyle = '#8d9a7a'; ctx.fillRect(px2, py2 - 3, TS, TS); ctx.fillStyle = '#a6b38f'; ctx.fillRect(px2 + 2, py2 - 1, TS - 4, TS - 6); ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.fillRect(px2 + 6, py2 + 3, 6, 6); }
     if (t === 'r') { for (var k = 0; k < 6; k++) { var rx = px2 + 8 + ((k * 13 + x2 * 7) % 28), ry = py2 + 8 + ((k * 17 + y2 * 5) % 28); circ(rx + 1, ry + 2, 4, 'rgba(0,0,0,0.3)'); circ(rx, ry, 4, '#8b7d6b'); } }
   }
-  drawObjectives();
+  drawObjectives(); drawPackMission();
   drawHighlights();
   // raised terrain and units together, sorted by row
   var objs = [];
@@ -3605,7 +5055,7 @@ function drawBoard() {
 function drawDownMarker(u) {
   var c = centerPx(u.x, u.y), x = c[0], y = c[1], f = Math.min(1, (clock - u.downT) / 600);
   var A2d = art2();
-  if (A2d) { ctx.save(); ctx.filter = 'grayscale(1) brightness(0.65)'; A2d.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, u.d.role, { downed: true, teamRing: false, facing: u.side === 0 ? 0 : Math.PI }); ctx.filter = 'none'; ctx.restore(); }
+  if (A2d) { ctx.save(); ctx.filter = 'grayscale(1) brightness(0.65)'; A2d.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, spriteRole(u.d), { downed: true, teamRing: false, facing: u.side === 0 ? 0 : Math.PI }); ctx.filter = 'none'; ctx.restore(); }
   else {
   ctx.save(); ell(x + 2, y + 10, 18, 7, 'rgba(0,0,0,0.4)'); ell(x, y + 8, 17, 7, '#3a3a3a');
   ctx.translate(x, y + 2); ctx.rotate(f * 1.2); rr(-9, -10, 18, 20, 6, '#5e5e5e', 'rgba(0,0,0,0.5)', 1.5); circ(0, -13, 6, '#777'); ctx.restore();
@@ -3637,7 +5087,7 @@ function drawObjectives() {
   });
 }
 function drawArtifact() {
-  var A = G.artifact; if (!A) return;
+  var A = G.artifact; if (!A || G.pm) return;
   var cx = BX + A.x * TS, cy = BY + A.y * TS - (A.carrier ? 28 : 0) + Math.sin(clock / 300) * 3;
   if (!A.carrier) { ctx.save(); ctx.globalAlpha = 0.25; circ(cx, cy, 1.3 * TS, '#ce93d8'); ctx.restore(); }
   ctx.save(); ctx.shadowColor = '#e1bee7'; ctx.shadowBlur = 18; ctx.translate(cx, cy); ctx.rotate(clock / 700);
@@ -3645,16 +5095,17 @@ function drawArtifact() {
 }
 function drawUnit(u) {
   var F = faction(u.side), p = centerPx(u.px, u.py), x = p[0], y = p[1];
-  var elev = tileAt(u.x, u.y) === 'h' ? -4 : 0; y += elev;
+  var elev = tileAt(u.x, u.y) === 'h' ? -4 : 0; y += elev - (u.hop || 0);
   var spent = !u.ready && !u.down && u !== G.active;
   ctx.save();
   if (u.down) { var f = (clock - u.downT) / 1600; ctx.globalAlpha = Math.max(0, 1 - f); y += f * 6; }
   ctx.globalAlpha *= (u.order === 'hide' && !u.down ? 0.78 : 1);
+  if (G.plan && G.plan.u === u && G.plan.steps.length) ctx.globalAlpha *= 0.6;
   var A2u = art2();
   if (A2u && !u.down) {
     var face = u.side === 0 ? 0 : Math.PI; var ne = null, nd = 99; enemiesOf(u).forEach(function (e) { var dd = cheb(e.x, e.y, u.x, u.y); if (dd < nd) { nd = dd; ne = e; } }); if (ne) face = ne.x < u.x ? Math.PI : 0;
     if (clock - u.flash < 200) ctx.filter = 'brightness(1.8)';
-    A2u.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, u.d.role, { facing: face, teamRing: (G.cfg.mode === 'coop' && u.side === 0 && G.sides[0].human) ? (u.owner === 1 ? '#7fd8ff' : '#ff9ad8') : false, done: spent, time: clock });
+    A2u.drawOperative(ctx, x, y + 9, 15, G.sides[u.side].faction, spriteRole(u.d), { facing: face, teamRing: (G.cfg.mode === 'coop' && u.side === 0 && G.sides[0].human) ? (u.owner === 1 ? '#7fd8ff' : '#ff9ad8') : false, done: spent, time: clock });
     ctx.filter = 'none';
     ctx.restore();
   } else {
@@ -3757,7 +5208,7 @@ function drawPuffs() {
 }
 function drawFloats() {
   G.floats = G.floats.filter(function (f) { return clock - f.t < 1300; });
-  G.floats.forEach(function (f) { var k = (clock - f.t) / 1300, c = centerPx(f.x, f.y); ctx.globalAlpha = 1 - k * k; ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.75)'; ctx.font = 'bold ' + (f.big ? 22 : 15) + 'px "Trebuchet MS", sans-serif'; ctx.textAlign = 'center'; ctx.strokeText(f.text, c[0], c[1] - k * 34); text(f.text, c[0], c[1] - k * 34, f.big ? 22 : 15, f.col, 'center', true); ctx.globalAlpha = 1; });
+  G.floats.forEach(function (f) { var k = (clock - f.t) / 1300, c = centerPx(f.x, f.y), pop = k < 0.12 ? 0.6 + k / 0.12 * 0.6 : k < 0.25 ? 1.2 - (k - 0.12) / 0.13 * 0.2 : 1, fs0 = Math.round((f.big ? 22 : 15) * pop); ctx.globalAlpha = 1 - k * k; ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(0,0,0,0.75)'; ctx.font = 'bold ' + fs0 + 'px "Trebuchet MS", sans-serif'; ctx.textAlign = 'center'; ctx.strokeText(f.text, c[0], c[1] - k * 34); text(f.text, c[0], c[1] - k * 34, fs0, f.col, 'center', true); ctx.globalAlpha = 1; });
 }
 function drawDie(x, y, s, d, rolling) {
   var col = { crit: '#ffd54f', hit: '#66bb6a', block: '#42a5f5', auto: '#90caf9', cancel: '#9e9e9e', miss: '#eceff1' }[d.res] || '#eceff1';
@@ -3775,14 +5226,14 @@ function drawDie(x, y, s, d, rolling) {
 function drawTray() {
   var T = G.tray; if (!T) return;
   var age = clock - T.t; if (age > 4200 && G.phase !== 'busy') return;
-  var rolling = age < 650;
+  var rolling = age < 380 + 6 * 70 + (T.rows.length - 1) * 120;
   var w = 470, h = 34 + T.rows.length * 46 + (T.note ? 26 : 0), x = BX + (GW * TS - w) / 2, y = BY + GH * TS - h - 8;
   ctx.save(); ctx.globalAlpha = age > 3600 ? Math.max(0, 1 - (age - 3600) / 600) : 1;
   rr(x, y, w, h, 12, 'rgba(18,24,30,0.9)', 'rgba(255,255,255,0.25)', 1.5);
   text(T.title, x + w / 2, y + 16, 15, '#ffd76a', 'center', true);
   T.rows.forEach(function (r, i) {
     var ry = y + 50 + i * 46; text(r.label, x + 12, ry, 13, r.col, 'left', true, 120);
-    r.dice.forEach(function (d, j) { drawDie(x + 160 + j * 42, ry, 34, d, rolling); });
+    r.dice.forEach(function (d, j) { var settle = 380 + j * 70 + i * 120, rl = age < settle, bz = !rl && age < settle + 160 ? 1 + 0.25 * Math.sin((age - settle) / 160 * Math.PI) : 1, jy = rl ? Math.sin(age / 40 + j) * 4 : 0; ctx.save(); ctx.translate(x + 160 + j * 42, ry + jy); ctx.scale(bz, bz); drawDie(0, 0, 34, d, rl); ctx.restore(); });
   });
   if (T.note && !rolling) text(T.note, x + w / 2, y + h - 16, 15, '#fff', 'center', true);
   ctx.restore();
@@ -3906,6 +5357,7 @@ function drawPreview() {
   var cells = P.kind === 'fight' ? [['DAMAGE', Math.round(o.any * 100) + '%'], ['AVG DMG', o.avg.toFixed(1)], ['TAKE OUT', Math.round(o.ko * 100) + '%'], ['HIT BACK', o.back.toFixed(1)]] : [['DAMAGE', Math.round(o.any * 100) + '%'], ['AVG DMG', o.avg.toFixed(1)], ['TAKE OUT', Math.round(o.ko * 100) + '%'], ['TARGET HP', String(P.target.hp)]];
   cells.forEach(function (c, i) { var cx = x + 14 + i * 112; rr(cx, y + 34, 104, 40, 5, 'rgba(0,0,0,0.4)'); text(c[0], cx + 52, y + 45, 9, PAL.dim, 'center', true); text(c[1], cx + 52, y + 62, 17, i === 2 && o.ko > 0.5 ? PAL.green : PAL.bone, 'center', true); });
   lines.forEach(function (l, i) { text('• ' + l, x + 16, y + 86 + i * 15, 11, PAL.bone, 'left', false, w - 30); });
+  button('why', x + 14, y + h - 34, 90, 26, 'WHY?', { nav: false, col: '#2f3438', tip: 'Explain these odds step by step (Y key / Y button).' });
   button('fire', x + w - 220, y + h - 34, 100, 26, P.kind === 'fight' ? 'FIGHT' : 'FIRE', { col: '#6b3a22', key: '', nav: false });
   button('cancel', x + w - 112, y + h - 34, 100, 26, 'Cancel', { nav: false });
 }
@@ -3943,7 +5395,7 @@ function drawPadHints() {
 }
 function drawGame() {
   drawTable(); drawBoard(); drawTopBar(); drawRoster(0); drawRoster(1); drawInfoPanel(); drawActionBar(); drawLog();
-  drawHoverInfo(); drawTray(); drawPreview(); drawBanner(); drawWhy(); drawPadHints();
+  drawCoopCursors(); drawPlan(); drawHoverInfo(); drawTray(); drawPreview(); drawWhyExplain(); drawTutorial(); drawBanner(); drawWhy(); drawPadHints(); drawDiceAsk();
   drawSmallCorner();
   if (G.over && clock - G.overT > 1200) drawVictory();
   if (S.pause) drawPause();
@@ -4036,37 +5488,46 @@ function drawTitle() {
   button('m:hotseat', bx, by + gap, bw, bh, 'TWO PLAYERS', { sub: 'Hotseat: share one screen', col: '#2f3438' });
   button('m:coop', bx, by + gap * 2, bw, bh, 'CO-OP VS COMPUTER', { sub: 'Each player commands 3 operatives', col: '#2f3438' });
   button('m:aivai', bx, by + gap * 3, bw, bh, 'WATCH AI VS AI', { sub: 'See how the game plays', col: '#2f3438' });
-  button('m:help', bx, by + gap * 4, bw / 2 - 4, 40, 'RULES', { col: '#2a2e31' });
-  button('m:controls', bx + bw / 2 + 4, by + gap * 4, bw / 2 - 4, 40, 'CONTROLS', { col: '#2a2e31' });
-  button('m:mute', bx, by + gap * 4 + 48, bw, 32, settings.mute ? 'Sound: OFF' : 'Sound: ON', { col: '#2a2e31', size: 13 });
+  var tw3 = (bw - 16) / 3;
+  button('m:tutorial', bx, by + gap * 4, tw3, 40, 'TUTORIAL', { col: '#3a3123', size: 14 });
+  button('m:help', bx + tw3 + 8, by + gap * 4, tw3, 40, 'RULES', { col: '#2a2e31', size: 14 });
+  button('m:controls', bx + 2 * (tw3 + 8), by + gap * 4, tw3, 40, 'CONTROLS', { col: '#2a2e31', size: 14 });
+  button('m:codex', bx, by + gap * 4 + 48, bw / 2 - 4, 32, 'CODEX', { col: '#2a2e31', size: 13 });
+  button('m:mute', bx + bw / 2 + 4, by + gap * 4 + 48, bw / 2 - 4, 32, settings.mute ? 'Sound: OFF' : 'Sound: ON', { col: '#2a2e31', size: 13 });
   text('v' + VERSION, W - 16, H - 16, 14, PAL.brass, 'right', true);
   text(S.padConnected ? 'Controller connected' : 'Mouse, touch, keyboard or Xbox controller', 16, H - 16, 12, PAL.dim, 'left');
 }
 var SETUP_ROWS = [
   { k: 'faction', name: 'Your kill team', vals: ['lumenGuard', 'rustclawClan'], lab: function (v) { return FACTIONS[v].name; } },
   { k: 'diff', name: 'AI difficulty', vals: ['easy', 'normal', 'hard'], lab: function (v) { return v.charAt(0).toUpperCase() + v.slice(1); } },
-  { k: 'mission', name: 'Mission', vals: ['capture', 'koth', 'terminals', 'uplink', 'artifact', 'purge', 'random'], lab: function (v) { return v === 'random' ? 'Random' : MISSIONS[v].name; } },
-  { k: 'map', name: 'Kill zone', vals: MAPS.map(function (m) { return m.id; }).concat(['random']), lab: function (v) { return v === 'random' ? 'Random (generated)' : MAPS.filter(function (m) { return m.id === v; })[0].name; } },
-  { k: 'tips', name: 'Hints', vals: [true, false], lab: function (v) { return v ? 'On' : 'Off'; } }
+  { k: 'mission', name: 'Mission', vals: function () { return Object.keys(MISSIONS).concat(['random']); }, lab: function (v) { return v === 'random' ? 'Random' : MISSIONS[v].name; } },
+  { k: 'map', name: 'Kill zone', vals: function () { return MAPS.map(function (m) { return m.id; }).concat(['random']); }, lab: function (v) { return v === 'random' ? 'Random (generated)' : MAPS.filter(function (m) { return m.id === v; })[0].name; } },
+  { k: 'tips', name: 'Hints', vals: [true, false], lab: function (v) { return v ? 'On' : 'Off'; } },
+  { k: 'planMode', name: 'Plan mode', vals: [true, false], lab: function (v) { return v !== false ? 'On: plan, then execute' : 'Off: act instantly'; } },
+  { k: 'realDice', name: 'Real dice', vals: [false, true], lab: function (v) { return v ? 'On: I roll my own dice' : 'Off: the game rolls'; } },
+  { k: 'realDiceAI', name: 'AI dice', vals: [false, true], lab: function (v) { return v ? 'I roll for the AI too' : 'AI auto-rolls'; } },
+  { k: 'sfx', name: 'Sound effects', vals: ['field', 'pack'], lab: function (v) { return v === 'pack' ? 'Classic pack' : 'Field (default)'; } },
+  { k: 'coopPad', name: 'Co-op controls', only: 'coop', vals: [true, false], lab: function (v) { return v ? 'P1 mouse/keys, P2 controller' : 'Shared, take turns'; } }
 ];
-function cycleSetting(row, dir) { var R = SETUP_ROWS[row], i = R.vals.indexOf(settings[R.k]); if (i < 0) i = 0; settings[R.k] = R.vals[(i + dir + R.vals.length) % R.vals.length]; saveSettings(); SFX.click(); }
+function cycleSetting(row, dir) { var R = SETUP_ROWS[row], V = typeof R.vals === 'function' ? R.vals() : R.vals, i = V.indexOf(settings[R.k]); if (i < 0) i = 0; settings[R.k] = V[(i + dir + V.length) % V.length]; saveSettings(); SFX.click(); }
 function drawSetup() {
   menuBg();
   var md = S.setupMode;
   ttext({ vsai: 'SOLO VS COMPUTER', hotseat: 'TWO PLAYERS', coop: 'CO-OP VS COMPUTER', aivai: 'AI VS AI' }[md], W / 2, 90, 36, PAL.bone, 'center', 4);
   text({ vsai: 'You command one kill team. The computer commands the other.', hotseat: 'Player 1 takes the first team below; Player 2 gets the other. Pass the controls when the banner says so.', coop: 'Player 1 (blue ring) and Player 2 (pink ring) each command 3 operatives and take turns against the computer.', aivai: 'Two computer commanders fight. Great for learning the rules.' }[md], W / 2, 130, 14, PAL.dim, 'center');
-  var x = W / 2 - 470, y = 170;
+  var x = W / 2 - 470, y = 160, vi = 0;
   SETUP_ROWS.forEach(function (R, i) {
     if (R.k === 'diff' && md === 'hotseat') return;
-    var yy = y + i * 64;
-    text(R.name.toUpperCase() + (R.k === 'faction' && md === 'hotseat' ? ' (PLAYER 1)' : R.k === 'faction' && md === 'aivai' ? ' (AI A)' : ''), x, yy + 22, 14, PAL.brass, 'left', true);
-    button('s:' + i, x + 260, yy, 340, 44, '< ' + R.lab(settings[R.k]) + ' >', { col: '#2f3438' });
+    if (R.only && R.only !== md) return;
+    var yy = y + vi * 44; vi++;
+    text(R.name.toUpperCase() + (R.k === 'faction' && md === 'hotseat' ? ' (PLAYER 1)' : R.k === 'faction' && md === 'aivai' ? ' (AI A)' : ''), x, yy + 19, 13, PAL.brass, 'left', true);
+    button('s:' + i, x + 230, yy, 340, 36, '< ' + R.lab(settings[R.k]) + ' >', { col: '#2f3438', size: 14 });
   });
   var M = settings.mission === 'random' ? null : MISSIONS[settings.mission];
-  if (M) { rr(x, y + 5 * 64 + 4, 600, 70, 6, 'rgba(0,0,0,0.4)', PAL.line, 1); text('MISSION BRIEFING', x + 12, y + 5 * 64 + 20, 11, PAL.brass, 'left', true); textWrap(M.how, x + 12, y + 5 * 64 + 40, 576, 12, PAL.bone, 16); }
+  if (M) { var bx0 = W / 2 + 150, by0 = 420; rr(bx0, by0, 340, 180, 6, 'rgba(0,0,0,0.4)', PAL.line, 1); text('MISSION BRIEFING: ' + M.name.toUpperCase(), bx0 + 12, by0 + 16, 11, PAL.brass, 'left', true, 316); textWrap(M.how, bx0 + 12, by0 + 36, 316, 12, PAL.bone, 16); }
   drawMiniMap(W / 2 + 180, 190);
-  button('s:start', W / 2 - 170, 600, 340, 54, 'DEPLOY', { sub: 'Start the match', col: '#4a3a20', size: 18 });
-  button('s:back', W / 2 - 170, 664, 340, 36, 'Back', { col: '#2a2e31', size: 14 });
+  button('s:start', W / 2 - 170, 656, 340, 48, 'DEPLOY', { sub: 'Start the match', col: '#4a3a20', size: 18 });
+  button('s:back', W / 2 - 170, 710, 340, 32, 'Back', { col: '#2a2e31', size: 14 });
 }
 function drawMiniMap(x0, y0) {
   var def = settings.map === 'random' ? null : MAPS.filter(function (m) { return m.id === settings.map; })[0];
@@ -4110,10 +5571,12 @@ function drawControls() {
 }
 function drawPause() {
   ctx.fillStyle = 'rgba(0,0,0,0.65)'; ctx.fillRect(0, 0, W, H);
-  panel(W / 2 - 200, 150, 400, 480);
-  ttext('PAUSED', W / 2, 210, 30, PAL.bone, 'center', 4);
+  panel(W / 2 - 200, 60, 400, 730);
+  ttext('PAUSED', W / 2, 100, 30, PAL.bone, 'center', 4);
   var labels = [['p:resume', 'Resume'], ['p:rules', 'Rules'], ['p:controls', 'Controls'], ['p:restart', 'Restart match'], ['p:menu', 'Main menu'], ['p:mute', settings.mute ? 'Sound: OFF' : 'Sound: ON'], ['p:music', settings.music ? 'Music: ON' : 'Music: OFF']];
-  labels.forEach(function (l, i) { button(l[0], W / 2 - 150, 250 + i * 54, 300, 44, l[1], { col: i === 0 ? '#3a3123' : '#2f3438' }); });
+  labels.push(['p:plan', 'Plan mode: ' + (settings.planMode !== false ? 'ON' : 'OFF')]);
+  labels.push(['p:realdice', 'Real dice: ' + (settings.realDice ? 'ON' : 'OFF')], ['p:realai', 'AI dice: ' + (settings.realDiceAI ? 'I roll them' : 'auto-roll')]);
+  labels.forEach(function (l, i) { button(l[0], W / 2 - 150, 128 + i * 50, 300, 42, l[1], { col: i === 0 ? '#3a3123' : '#2f3438' }); });
 }
 function drawVictory() {
   ctx.fillStyle = 'rgba(0,0,0,0.7)'; ctx.fillRect(0, 0, W, H);
@@ -4165,11 +5628,15 @@ var CAMPAIGN = {
     { id: 'gun', name: 'Veteran Gunner', text: '+1 ranged die.' }
   ]
 };
-var CKEY = 'projectSkirmishCampaign1';
+var CKEY0 = 'projectSkirmishCampaign1', CAMP_IDX = 0;
+var CAMPAIGNS = [CAMPAIGN], CODEX = [];
+function CUR() { return CAMPAIGNS[CAMP_IDX] || CAMPAIGN; }
+function ckey() { return CAMP_IDX === 0 ? CKEY0 : CKEY0 + '_' + (CUR().id || 'c' + CAMP_IDX); }
+function pickCampaign(i) { CAMP_IDX = Math.max(0, Math.min(CAMPAIGNS.length - 1, i)); camp = null; loadCampaign(); }
 var camp = null; // { faction, idx, ops:[{xp, perks:[], hurt}], won:[] }
 function newCampaign(f) { camp = { faction: f, idx: 0, ops: FACTIONS[f].operatives.map(function () { return { xp: 0, perks: [], hurt: false }; }) }; saveCampaign(); }
-function saveCampaign() { if (!useStorage) return; try { if (camp) localStorage.setItem(CKEY, JSON.stringify(camp)); else localStorage.removeItem(CKEY); } catch (e) {} }
-function loadCampaign() { if (!useStorage) return; try { var c = JSON.parse(localStorage.getItem(CKEY) || 'null'); if (c && c.ops) camp = c; } catch (e) {} }
+function saveCampaign() { if (!useStorage) return; try { if (camp) localStorage.setItem(ckey(), JSON.stringify(camp)); else localStorage.removeItem(ckey()); } catch (e) {} }
+function loadCampaign() { if (!useStorage) return; try { var c = JSON.parse(localStorage.getItem(ckey()) || 'null'); if (c && c.ops) camp = c; } catch (e) {} }
 loadCampaign();
 function opLevel(o) { var L = 1; CAMPAIGN.xpLevels.forEach(function (t, i) { if (o.xp >= t) L = i + 1; }); return Math.min(L, CAMPAIGN.xpLevels.length); }
 // mission code: base32 of faction(1) idx(3) + per op: xp(5) perks 3x3 bits(9) hurt(1)
@@ -4193,7 +5660,7 @@ function decodeCampaign(code) {
   var c = { faction: rd(1) ? 'rustclawClan' : 'lumenGuard', idx: rd(3), ops: [] };
   for (var o = 0; o < 6; o++) { var op = { xp: rd(5), perks: [], hurt: false }; for (var q = 0; q < 3; q++) { var n = rd(3); if (n > 0 && n <= CAMPAIGN.perks.length) op.perks.push(CAMPAIGN.perks[n - 1].id); } op.hurt = !!rd(1); c.ops.push(op); }
   if (rd(5) !== sum) return null;
-  if (c.idx > CAMPAIGN.missions.length) return null;
+  if (c.idx > CUR().missions.length) return null;
   return c;
 }
 function applyPerks(def, perks) {
@@ -4210,7 +5677,7 @@ function applyPerks(def, perks) {
 }
 function applyCampaignToUnits() {
   if (!G.cfg.campaign || !camp) return;
-  var M = CAMPAIGN.missions[camp.idx] || CAMPAIGN.missions[CAMPAIGN.missions.length - 1];
+  var M = CUR().missions[camp.idx] || CUR().missions[CUR().missions.length - 1];
   G.units.forEach(function (u, i) {
     if (u.side === 0) {
       var o = camp.ops[i % 6]; u.d = applyPerks(u.d, o.perks); u.maxHp = u.d.hp; u.hp = o.hurt ? Math.max(1, u.d.hp - 3) : u.d.hp; u.level = opLevel(o);
@@ -4243,26 +5710,27 @@ function perkOptions(i) {
 }
 function mkSeeded(s) { var a = s | 0 || 1; return function () { a = (a + 0x6D2B79F5) | 0; var t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 function startCampaignMission() {
-  var M = CAMPAIGN.missions[camp.idx]; if (!M) return;
+  var M = CUR().missions[camp.idx]; if (!M) return;
   startMatch({ mode: 'vsai', campaign: true, faction: camp.faction, diff: M.diff, mission: M.mission, map: M.map });
-  banner('OPERATION LANTERN ' + (camp.idx + 1) + '/' + CAMPAIGN.missions.length, M.name.toUpperCase(), PAL.brass, 1800);
+  banner(CUR().name.toUpperCase() + ' ' + (camp.idx + 1) + '/' + CUR().missions.length, M.name.toUpperCase(), PAL.brass, 1800);
 }
 function drawCampaign() {
   menuBg();
-  ttext(CAMPAIGN.name.toUpperCase(), W / 2, 70, 36, PAL.bone, 'center', 5);
+  ttext(CUR().name.toUpperCase(), W / 2, 70, 36, PAL.bone, 'center', 5);
+  if (CAMPAIGNS.length > 1) CAMPAIGNS.forEach(function (C, i) { button('cp:pick:' + i, 60 + i * 210, 20, 200, 30, C.name, { col: i === CAMP_IDX ? '#4a3a20' : '#2a2e31', size: 13 }); });
   if (!camp) {
-    text('A chain of ' + CAMPAIGN.missions.length + ' operations. Your operatives gain experience and perks. Nobody is lost for good: operatives taken out of action start the next mission hurt.', W / 2, 110, 14, PAL.dim, 'center');
+    text('A chain of ' + CUR().missions.length + ' operations. Your operatives gain experience and perks. Nobody is lost for good: operatives taken out of action start the next mission hurt.', W / 2, 110, 14, PAL.dim, 'center');
     button('cp:new:lumenGuard', W / 2 - 360, 170, 340, 90, 'LUMEN GUARD', { sub: FACTIONS.lumenGuard.style, col: '#22403c' });
     button('cp:new:rustclawClan', W / 2 + 20, 170, 340, 90, 'RUSTCLAW CLAN', { sub: FACTIONS.rustclawClan.style, col: '#4a2c18' });
     button('cp:code', W / 2 - 170, 300, 340, 46, 'ENTER MISSION CODE', { col: '#2f3438' });
     button('cp:back', W / 2 - 170, 360, 340, 40, 'Back', { col: '#2a2e31' });
     return;
   }
-  var done = camp.idx >= CAMPAIGN.missions.length;
+  var done = camp.idx >= CUR().missions.length;
   var x0 = 60, y0 = 110;
   panel(x0, y0, 420, 520);
   text('OPERATIONS', x0 + 16, y0 + 20, 12, PAL.brass, 'left', true);
-  CAMPAIGN.missions.forEach(function (m, i) {
+  CUR().missions.forEach(function (m, i) {
     var y = y0 + 44 + i * 62, cur = i === camp.idx, fin = i < camp.idx;
     rr(x0 + 12, y, 396, 54, 6, cur ? 'rgba(201,164,92,0.18)' : 'rgba(0,0,0,0.3)', cur ? PAL.brass : PAL.line, cur ? 2 : 1);
     text((i + 1) + '. ' + m.name + (m.boss ? '  (final)' : ''), x0 + 24, y + 18, 14, fin ? PAL.green : cur ? PAL.bone : PAL.dim, 'left', true);
@@ -4272,7 +5740,7 @@ function drawCampaign() {
   var x1 = 500, y1 = 110;
   panel(x1, y1, 720, 520);
   if (done) { ttext('OPERATION COMPLETE', x1 + 360, y1 + 40, 26, PAL.brass, 'center', 3); text('The gate is ours. Your squad is ready for whatever comes through it.', x1 + 360, y1 + 74, 14, PAL.bone, 'center'); }
-  else { var M = CAMPAIGN.missions[camp.idx]; text('BRIEFING: ' + M.name.toUpperCase(), x1 + 16, y1 + 22, 14, PAL.brass, 'left', true); textWrap(M.brief + ' ' + MISSIONS[M.mission].how, x1 + 16, y1 + 46, 688, 13, PAL.bone, 18); }
+  else { var M = CUR().missions[camp.idx]; text('BRIEFING: ' + M.name.toUpperCase(), x1 + 16, y1 + 22, 14, PAL.brass, 'left', true); textWrap(M.brief + ' ' + MISSIONS[M.mission].how, x1 + 16, y1 + 46, 688, 13, PAL.bone, 18); }
   text('SQUAD: ' + FACTIONS[camp.faction].name.toUpperCase(), x1 + 16, y1 + 128, 12, PAL.brass, 'left', true);
   FACTIONS[camp.faction].operatives.forEach(function (d, i) {
     var o = camp.ops[i], cx = x1 + 16 + (i % 2) * 350, cy = y1 + 146 + Math.floor(i / 2) * 96, L = opLevel(o), nxt = CAMPAIGN.xpLevels[L] || null;
@@ -4295,7 +5763,7 @@ function drawPerks() {
   if (!S.perkChoices) S.perkChoices = perkOptions(i);
   ttext('PROMOTION', W / 2, 120, 36, PAL.brass, 'center', 5);
   text(d.name + ' (' + d.role + ') reached level ' + opLevel(o) + '. Choose one perk.', W / 2, 165, 16, PAL.bone, 'center', true);
-  S.perkChoices.forEach(function (p, k) { button('pk:' + p.id, W / 2 - 480 + k * 330, 230, 300, 120, p.name, { sub: p.text, col: '#2f3438', size: 20 }); });
+  S.perkChoices.forEach(function (p, k) { button('pk:' + p.id, W / 2 - 480 + k * 330, 230, 300, 120, p.name, { sub: p.text, col: '#2f3438', size: 24, subSize: 17 }); });
 }
 function drawCodeEntry() {
   menuBg(); panel(W / 2 - 330, 90, 660, 560);
@@ -4310,6 +5778,9 @@ function drawCodeEntry() {
   text('Type with the keyboard, or pick letters with the mouse or controller.', W / 2, 580, 12, PAL.dim, 'center');
 }
 function campaignButton(id) {
+  if (id.indexOf('cp:pick:') === 0) { pickCampaign(+id.slice(8)); S.focusId = null; return true; }
+  if (id === 'm:codex' || id === 'cx:back') { S.screen = id === 'm:codex' ? 'codex' : 'title'; S.codexI = S.codexI || 0; S.focusId = null; return true; }
+  if (id.indexOf('cx:') === 0) { S.codexI = +id.slice(3); return true; }
   if (id.indexOf('cp:new:') === 0) { newCampaign(id.slice(7)); return true; }
   if (id === 'cp:start') { startCampaignMission(); return true; }
   if (id === 'cp:abandon') { camp = null; saveCampaign(); S.focusId = null; return true; }
@@ -4338,6 +5809,479 @@ function campaignButton(id) {
   return false;
 }
 
+function drawCodex() {
+  menuBg();
+  ttext('CODEX', W / 2, 60, 36, PAL.bone, 'center', 6);
+  if (!CODEX.length) { text('No codex entries loaded.', W / 2, 200, 16, PAL.dim, 'center'); button('cx:back', W / 2 - 100, 700, 200, 40, 'Back', { col: '#2a2e31' }); return; }
+  var cats = [], x0 = 60, y = 100;
+  CODEX.forEach(function (e) { if (cats.indexOf(e.category) < 0) cats.push(e.category); });
+  panel(x0 - 10, 90, 360, 640);
+  var row = 0;
+  cats.forEach(function (c) {
+    text(String(c).toUpperCase(), x0, y + row * 25 + 12, 11, PAL.brass, 'left', true); row++;
+    CODEX.forEach(function (e, i) { if (e.category !== c) return; button('cx:' + i, x0, y + row * 25, 330, 22, e.title, { col: i === S.codexI ? '#4a3a20' : '#2a2e31', size: 12 }); row++; });
+  });
+  var E = CODEX[S.codexI] || CODEX[0];
+  panel(440, 90, 780, 640);
+  ttext(E.title.toUpperCase(), 830, 130, 24, PAL.brass, 'center', 3);
+  text(String(E.category).toUpperCase(), 830, 160, 11, PAL.dim, 'center', true);
+  textWrap(E.text, 470, 200, 720, 15, PAL.bone, 22);
+  button('cx:back', 1040, 680, 160, 36, 'Back', { col: '#2a2e31' });
+}
+
+/* ---------- v0.5: missions pack adapter (window.SkirmishMissions) ---------- */
+function spriteRole(d) { return { star: 'leader', square: 'heavy', scope: 'sniper', plus: 'medic', chevron: 'scout', fist: 'brawler' }[d.icon] || 'leader'; }
+function nearestOpen(x, y) {
+  for (var r = 0; r < 5; r++) for (var dx = -r; dx <= r; dx++) for (var dy = -r; dy <= r; dy++) {
+    if (Math.max(Math.abs(dx), Math.abs(dy)) !== r) continue; var xx = x + dx, yy = y + dy;
+    if (xx < 1 || yy < 0 || xx >= GW - 1 || yy >= GH) continue; if (!isBlockMove(tileAt(xx, yy))) return { x: xx, y: yy };
+  }
+  return null;
+}
+function packTargets() {
+  var pts = (G.mapDef.points && G.mapDef.points.length >= 3) ? G.mapDef.points : [[8, 6], [5, 3], [11, 9], [4, 9], [12, 2]];
+  var out = [];
+  pts.forEach(function (p) { var c = nearestOpen(Math.floor(p[0]), Math.floor(p[1])); if (c && !out.some(function (o) { return o.x === c.x && o.y === c.y; })) out.push(c); });
+  return out;
+}
+function packSetup() {
+  G.pm = null;
+  var M = MISSIONS[G.variant], SM = typeof window !== 'undefined' ? window.SkirmishMissions : null;
+  if (!M.pack || !SM) return;
+  G.units.forEach(function (u) { u.team = u.side + 1; });
+  var deploy = { 1: [], 2: [] };
+  for (var y = 0; y < GH; y++) for (var x = 0; x < GW; x++) { if (isBlockMove(tileAt(x, y))) continue; if (x <= 2) deploy[1].push({ x: x, y: y }); if (x >= GW - 3) deploy[2].push({ x: x, y: y }); }
+  var objs = M.pack === 'last-stand' ? [nearestOpen(8, 6) || { x: 8, y: 6 }] : packTargets();
+  objs = objs.map(function (o, i) { return { id: 'o' + i, x: o.x, y: o.y }; });
+  var st = { round: 0, rounds: RULES.rounds, width: GW, height: GH, units: G.units, objectives: objs, deploy: deploy };
+  st.mission = SM.createMissionState(M.pack, st);
+  G.pm = { id: M.pack, st: st };
+  if (M.pack === 'c2-extraction') { var am = st.mission.asset || objs[0]; G.terminals = [{ x: am.x, y: am.y, owner: -1, first: [false, false], pack: true, i: 0, asset: true }]; }
+  if (M.pack === 'c2-hold-the-line' || M.pack === 'c2-king-of-the-hill') { var cc = nearestOpen(8, 6) || { x: 8, y: 6 }; G.objectives = [{ x: cc.x + 0.5, y: cc.y + 0.5, owner: -1 }]; }
+  if (M.pack === 'sabotage' || M.pack === 'rescue' || M.pack === 'recon' || M.pack === 'c2-sabotage' || M.pack === 'c2-data-recovery') G.terminals = objs.map(function (o, i) { return { x: o.x, y: o.y, owner: -1, first: [false, false], pack: true, i: i }; });
+  if (M.pack === 'last-stand') G.objectives = [{ x: objs[0].x + 0.5, y: objs[0].y + 0.5, owner: -1 }];
+  if (M.pack === 'escort-vip' || M.pack === 'c2-vip-escort') { var v = G.units.filter(function (u) { return u.vip; })[0]; if (v) { if (st.mission.vip) { st.mission.vip.x = v.x; st.mission.vip.y = v.y; } } }
+  packSync(0);
+}
+function packUseful(side, t) {
+  var m = G.pm.st.mission, team = side + 1, id = G.pm.id;
+  if (id === 'sabotage') {
+    var enemyHalf = team === 1 ? t.x >= Math.floor(GW / 2) : t.x < Math.ceil(GW / 2), centre = t.x === Math.floor((GW - 1) / 2) || t.x === Math.ceil((GW - 1) / 2);
+    if (!enemyHalf && !centre) return !!(m.charges[t.i] && m.charges[t.i] !== team && !G.units.some(function (e) { return !e.down && e.side !== side && cheb(e.x, e.y, t.x, t.y) <= 1; }));
+    return !m.charges[t.i];
+  }
+  if (id === 'c2-sabotage') {
+    var n = m.nodes && m.nodes[t.i]; if (!n) return false;
+    var eh = team === 1 ? t.x >= Math.floor(GW / 2) : t.x < Math.ceil(GW / 2);
+    if (!eh) return !!(n.charge && n.charge !== team && !G.units.some(function (e) { return !e.down && e.side !== side && cheb(e.x, e.y, t.x, t.y) <= 1; }));
+    return !n.charge;
+  }
+  if (id === 'c2-data-recovery') { var cr = m.cores && m.cores[t.i]; return !!(cr && cr.carrier === null && !cr.taken); }
+  if (id === 'c2-extraction') { return side === 0 && m.asset && m.asset.carrier === null; }
+  if (id === 'rescue') { var c = m.cages[t.i]; return !!(c && !c.opened); }
+  if (id === 'recon') return !m.scans[t.i].by[team];
+  return false;
+}
+function packSync(side) {
+  if (!G || !G.pm) return;
+  if (G.pm.id === 'c2-extraction' && G.terminals[0] && G.pm.st.mission.asset) { var am = G.pm.st.mission.asset; G.terminals[0].x = am.x; G.terminals[0].y = am.y; }
+  G.terminals.forEach(function (t) { if (t.pack) t.owner = packUseful(side, t) ? -1 : side; });
+  if (G.pm.id === 'capture-flag') {
+    var f = G.pm.st.mission.flags[2 - side], car = f.carrier ? G.units.filter(function (u) { return u.id === f.carrier; })[0] : null;
+    G.artifact = { x: f.x + 0.5, y: f.y + 0.5, carrier: car || null, view: true };
+  }
+}
+function packReword(s) {
+  var R = [[/Picked up the enemy flag!?/, 'Enemy standard taken'], [/Flag returned home!?/, 'Standard returned'], [/Captured the flag!?/, 'Standard captured'], [/Carrying the enemy flag/, 'Holding the enemy standard'],
+    [/VIP still going/, 'Envoy still moving'], [/The VIP made it to the exit!?/, 'Envoy reached the extraction zone'], [/The VIP was stopped!?/, 'Envoy put out of action'], [/VIP kept (\d+) columns from the exit/, 'Envoy $1 columns short of the exit'],
+    [/Planted a spark-charge!?/, 'Demolition charge planted'], [/Defused a charge!?/, 'Charge defused'], [/Spark-charge went off on target (\d+)!?/, 'Charge detonated on target $1'], [/Sabotaged every enemy target!?/, 'Every enemy target charged'],
+    [/Rescued a pal!?/, 'Prisoners freed'], [/Rescued most of the pals!?/, 'Freed most of the prisoners'], [/First to scan this beacon!?/, 'First scan of a beacon'], [/Scanned a beacon!?/, 'Beacon scanned'], [/Scout bonus!?/, 'Scout bonus'],
+    [/Defenders held the middle/, 'Defenders held the centre'], [/Attackers took the middle!?/, 'Attackers hold the centre'], [/King of the Hill!?/, 'Holding the hill'], [/!/g, '']];
+  R.forEach(function (r) { s = s.replace(r[0], r[1]); }); return s;
+}
+function packNotes(notes, u) {
+  (notes || []).forEach(function (n) {
+    var s = packReword(n.why), col = n.team ? faction(n.team - 1).color : PAL.bone;
+    addLog(s + (n.vp ? ' (+' + n.vp + ' VP)' : '') + '.', col);
+    if (u) floatText(u.x, u.y - 0.7, n.vp ? '+' + n.vp + ' VP' : s.toUpperCase(), '#9be27a', true);
+    if (n.vp) SFX.score();
+  });
+}
+function packSyncVP() { var m = G.pm.st.mission; G.sides[0].vp = m.vp[1]; G.sides[1].vp = m.vp[2]; }
+function packEvent(type, u, pos) {
+  if (!G || !G.pm) return;
+  var st = G.pm.st; st.round = G.tp;
+  var notes = window.SkirmishMissions.onEvent(G.pm.id, st, { type: type, team: u.side + 1, unit: u, pos: pos });
+  packNotes(notes, u); packSyncVP();
+}
+function packInteract(u, o) {
+  var before = G.pm.st.mission.log.length;
+  packEvent(o.kind === 'terminal' ? 'use' : 'grab', u);
+  if (G.pm.st.mission.log.length === before) { floatText(u.x, u.y - 0.6, 'NO EFFECT', '#b0bec5'); addLog(u.name + ' interacts, but nothing happens here.', '#b0bec5'); }
+  SFX.build();
+}
+function packScore() {
+  var st = G.pm.st; st.round = G.tp;
+  var res = window.SkirmishMissions.scoreRound(G.pm.id, st);
+  packNotes(res.notes, null); packSyncVP();
+  G.pmFinished = res.finished && G.tp < RULES.rounds;
+  var lines = [faction(0).short + ' +' + res.gained[1] + ' VP', faction(1).short + ' +' + res.gained[2] + ' VP'];
+  addLog('Scoring (' + MISSIONS[G.variant].name + '): ' + lines.join(', ') + '. Total ' + G.sides[0].vp + ' - ' + G.sides[1].vp + '.', '#9be27a');
+  return lines;
+}
+function drawPackMission() {
+  if (!G.pm) return;
+  var m = G.pm.st.mission, id = G.pm.id, objs = G.pm.st.objectives;
+  if (id === 'capture-flag' || id === 'escort-vip') {
+    ctx.save(); ctx.globalAlpha = 0.08;
+    if (id === 'capture-flag') { ctx.fillStyle = faction(0).color; ctx.fillRect(BX, BY, 3 * TS, GH * TS); }
+    ctx.fillStyle = faction(1).color; ctx.fillRect(BX + (GW - 3) * TS, BY, 3 * TS, GH * TS); ctx.restore();
+    if (id === 'escort-vip') text('EXTRACTION ZONE', BX + (GW - 1.5) * TS, BY + 12, 10, PAL.brass, 'center', true);
+  }
+  if (id === 'c2-sabotage' || id === 'c2-data-recovery' || id === 'c2-extraction') G.terminals.forEach(function (t) {
+    var cx = BX + (t.x + 0.5) * TS, cy = BY + (t.y + 0.5) * TS;
+    rr(cx - 14, cy - 14, 28, 28, 4, 'rgba(20,22,24,0.85)', PAL.brass, 1.5);
+    if (id === 'c2-sabotage') { var nd = m.nodes && m.nodes[t.i]; ctx.fillStyle = '#6d7378'; ctx.fillRect(cx - 9, cy - 6, 18, 12); if (nd && nd.charge) circ(cx + 8, cy - 8, 5, Math.floor(clock / 300) % 2 ? '#ff6e40' : '#7a2a10', faction(nd.charge - 1).color, 2); }
+    else if (id === 'c2-data-recovery') { var co = m.cores && m.cores[t.i]; ctx.fillStyle = co && co.carrier === null && !co.taken ? '#4fc3f7' : '#455a64'; ctx.fillRect(cx - 6, cy - 9, 12, 18); }
+    else { circ(cx, cy, 8, '#e6dcc6'); text('ASSET', cx, cy + 22, 9, PAL.brass, 'center', true); }
+  });
+  if (id === 'sabotage' || id === 'rescue' || id === 'recon') objs.forEach(function (o, i) {
+    var cx = BX + (o.x + 0.5) * TS, cy = BY + (o.y + 0.5) * TS;
+    rr(cx - 15, cy - 15, 30, 30, 4, 'rgba(20,22,24,0.85)', PAL.brass, 1.5);
+    if (id === 'sabotage') {
+      ctx.fillStyle = '#6d7378'; ctx.fillRect(cx - 9, cy - 6, 18, 12); ctx.fillStyle = '#3c4144'; ctx.fillRect(cx - 9, cy - 1, 18, 2);
+      var ch = m.charges[i]; if (ch) { var on = Math.floor(clock / 300) % 2; circ(cx + 8, cy - 8, 5, on ? '#ff6e40' : '#7a2a10', faction(ch - 1).color, 2); }
+    } else if (id === 'rescue') {
+      var c = m.cages[i]; ctx.strokeStyle = c && c.opened ? faction(c.by - 1).color : '#b0bec5'; ctx.lineWidth = 2;
+      for (var b = -8; b <= 8; b += 4) { ctx.beginPath(); ctx.moveTo(cx + b, cy - 10); ctx.lineTo(cx + b, c && c.opened ? cy - 4 : cy + 10); ctx.stroke(); }
+      if (c && c.opened) text('FREED', cx, cy + 22, 9, faction(c.by - 1).color, 'center', true);
+    } else {
+      var s = m.scans[i]; ctx.strokeStyle = '#cfd8dc'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(cx, cy + 2, 9, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke(); ctx.beginPath(); ctx.moveTo(cx, cy + 2); ctx.lineTo(cx, cy + 10); ctx.stroke();
+      if (s.by[1]) circ(cx - 9, cy + 11, 4, faction(0).color); if (s.by[2]) circ(cx + 9, cy + 11, 4, faction(1).color);
+    }
+  });
+  if (id === 'capture-flag') [1, 2].forEach(function (t) {
+    var f = m.flags[t], car = f.carrier ? G.units.filter(function (u) { return u.id === f.carrier; })[0] : null;
+    var p = car ? centerPx(car.px, car.py) : [BX + (f.x + 0.5) * TS, BY + (f.y + 0.5) * TS], x = p[0] + (car ? 10 : 0), y = p[1] - (car ? 22 : 0);
+    ctx.strokeStyle = '#d7ccc8'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x, y + 14); ctx.lineTo(x, y - 16); ctx.stroke();
+    var wv = Math.sin(clock / 250 + t) * 2; ctx.fillStyle = faction(t - 1).color; ctx.beginPath(); ctx.moveTo(x, y - 16); ctx.lineTo(x + 16, y - 12 + wv); ctx.lineTo(x, y - 6); ctx.closePath(); ctx.fill();
+    if (!f.atHome && !car) text('DROPPED', x, y + 22, 9, faction(t - 1).color, 'center', true);
+  });
+  if (id === 'escort-vip') G.units.forEach(function (u) { if (u.vip && !u.down) { var p = centerPx(u.px, u.py); ctx.setLineDash([4, 3]); circ(p[0], p[1] + 6, 20, null, PAL.brass, 2); ctx.setLineDash([]); text('ENVOY', p[0], p[1] - 28, 9, PAL.brass, 'center', true); } });
+}
+
+/* ---------- v0.5: audio pack routing ---------- */
+var PACK_SFX = { click: 'click', step: 'step', dice: 'dice', shot: 'laser', zap: 'laser', hit: 'shot', block: 'select', bonk: 'melee', down: 'down', heal: 'select', build: 'select', score: 'capture', turn: 'round', win: 'victory', bad: 'error', watch: 'overwatch' };
+Object.keys(SFX).forEach(function (k) {
+  var f = SFX[k];
+  SFX[k] = function () {
+    if (settings.sfx === 'pack' && !settings.mute && speed <= 4) {
+      var A = typeof window !== 'undefined' ? window.SkirmishAudio : null;
+      if (A && A.play) { try { A.unlock(); if (A.isMuted && A.isMuted()) A.setMuted(false); var nm = PACK_SFX[k]; if (k === 'win' && G && G.cfg.mode !== 'aivai' && G.cfg.mode !== 'hotseat' && G.winner >= 0 && !G.sides[G.winner].human) nm = 'defeat'; A.play(nm); return; } catch (e) {} }
+    }
+    return f.apply(null, arguments);
+  };
+});
+
+/* ---------- v0.5: co-op with P2 on the controller ---------- */
+function coopSplit() { return !!(G && G.cfg.mode === 'coop' && G.cfg.split && S.padConnected); }
+function setInputPlayer(p) {
+  if (!G || G.cfg.mode !== 'coop' || !G.cfg.split) { S.inputPlayer = p; return; }
+  if (S.inputPlayer === p) return;
+  G.cursors = G.cursors || { 1: { x: 2, y: 5 }, 2: { x: 2, y: 6 } };
+  G.cursors[S.inputPlayer || 1] = G.cursor; G.cursor = G.cursors[p] || { x: 2, y: 6 }; S.inputPlayer = p;
+}
+function coopBlocked() {
+  if (!coopSplit() || !G.active || G.active.side !== 0) return false;
+  if (G.active.owner === (S.inputPlayer || 1)) return false;
+  whyMsg('Player ' + G.active.owner + ' is commanding ' + G.active.name + '. Wait until they finish.');
+  return true;
+}
+function drawCoopCursors() {
+  if (!coopSplit()) return;
+  var cs = G.cursors || {}; var me = S.inputPlayer || 1;
+  [1, 2].forEach(function (p) {
+    var c = p === me ? G.cursor : cs[p]; if (!c) return;
+    var x = BX + c.x * TS, y = BY + c.y * TS, col = p === 1 ? '#7fd8ff' : '#ff9ad8';
+    ctx.save(); ctx.globalAlpha = p === me ? 1 : 0.55; ctx.strokeStyle = col; ctx.lineWidth = 2.5; ctx.strokeRect(x + 3, y + 3, TS - 6, TS - 6);
+    rr(x + 2, y - 12, 22, 14, 3, col); text('P' + p, x + 13, y - 5, 10, '#111', 'center', true); ctx.restore();
+  });
+}
+
+/* ---------- v0.5: "Why?" odds explainer ---------- */
+function pct(n) { return Math.round(n * 100) + '%'; }
+function hitChance(need) { return Math.max(0, Math.min(1, (7 - need) / 6)); }
+function whyLines(P) {
+  var p = P.p, o = P.od, L = [];
+  var crit = p.critOn || 6, need = p.need;
+  L.push('1. ATTACK DICE. You roll ' + p.dice + ' dice. Each die hits on ' + need + '+ (' + pct(hitChance(need)) + ' per die). A ' + (crit < 6 ? crit + ' or 6' : '6') + ' is a critical hit.');
+  L.push('   On average that is ' + (p.dice * hitChance(need)).toFixed(1) + ' hits, ' + (p.dice * hitChance(crit)).toFixed(1) + ' of them critical.');
+  if (P.kind !== 'fight') {
+    if (p.cover === 'light') L.push('2. COVER. The target is in light cover: critical hits count as normal hits.');
+    else if (p.cover === 'heavy') L.push('2. COVER. The target is in heavy cover: crits become normal hits, one hit is removed and the target gets one automatic save.');
+    else L.push('2. COVER. The target is in the open: no cover bonus.');
+    L.push('3. ARMOR. The target rolls ' + p.armorDice + ' armor dice, saving on ' + p.armorNeed + '+ (' + pct(hitChance(p.armorNeed)) + ' per die). A 6 can block a crit; two normal saves can also block a crit.');
+  } else {
+    L.push('2. CLOSE COMBAT. The defender rolls ' + p.ddice + ' dice needing ' + p.dneed + '+. Their hits first cancel your hits, then strike back at you.');
+  }
+  L.push((P.kind !== 'fight' ? '4' : '3') + '. DAMAGE. Each normal hit does ' + p.dmg[0] + ', each crit does ' + p.dmg[1] + '. Target has ' + P.target.hp + ' HP left.');
+  L.push('MODIFIERS: ' + p.why.join(' '));
+  L.push('RESULT. We simulated 2,500 attacks with these exact numbers: ' + pct(o.any) + ' did damage, ' + o.avg.toFixed(1) + ' damage on average, ' + pct(o.ko) + ' put the target out of action.');
+  return L;
+}
+function drawWhyExplain() {
+  if (!G.whyOpen || !G.preview) { G.whyOpen = false; return; }
+  var P = G.preview, w = 620, x = BX + (GW * TS - w) / 2, y = BY + 60, ls = [];
+  whyLines(P).forEach(function (l) { wrap(l, w - 40, 12).forEach(function (q) { ls.push(q); }); ls.push(''); });
+  var h = 70 + ls.length * 15;
+  panel(x, y, w, h);
+  ttext('WHY THESE ODDS?', x + w / 2, y + 22, 18, PAL.brass, 'center', 2);
+  ls.forEach(function (l, i) { text(l, x + 20, y + 48 + i * 15, 12, /^(RESULT|MODIFIERS)/.test(l) ? PAL.brass : PAL.bone, 'left', /^\d\.|^RESULT|^MODIFIERS/.test(l)); });
+  button('whyclose', x + w - 120, y + h - 34, 100, 26, 'Close', { nav: false });
+}
+
+/* ---------- v0.5: tutorial drill ---------- */
+var TUT = [
+  { t: 'TRAINING DRILL. Activate an operative: click Captain Vela, or press Tab (LT on a controller).', done: function () { return G.active && G.active.side === 0; } },
+  { t: 'Each activation has 2 Action Points (AP). Blue squares show where you can Move, cyan squares are a longer Dash. Click a square to move.', done: function () { return G.tutFlags.move || G.tutFlags.dash; } },
+  { t: 'An enemy with a red ring is in range and in sight. Click it (or pick Shoot) to open the odds panel.', done: function () { return !!G.preview || G.tutFlags.shoot; } },
+  { t: 'The odds panel shows the chance to cause damage, the average damage and the chance to put the target out of action. Press WHY? for the full breakdown, then FIRE.', done: function () { return G.tutFlags.shoot || G.tutFlags.fight; } },
+  { t: 'Orders: on HIDE an operative in cover cannot be targeted, but it cannot shoot. Switch with O (Y on a controller) before its first action.', done: function () { return G.tutFlags.order; } },
+  { t: 'WATCH (1 AP) sets overwatch: the operative fires at the first enemy that moves through its sight. End an activation with End (X).', done: function () { return G.tutFlags.watch || G.tp >= 2; } },
+  { t: 'Activations alternate between the teams. At the end of each Turning Point, every marker you control scores 1 VP. Stand near the markers.', done: function () { return G.tp >= 2; } },
+  { t: 'Drill complete. Finish the engagement: hold the markers or put the enemy team out of action.', done: function () { return false; } }
+];
+function tutTick() {
+  if (!G || !G.tut || G.over) return;
+  var s = TUT[G.tut.step]; if (s && s.done() && G.tut.step < TUT.length - 1) { G.tut.step++; G.tut.t = clock; SFX.score(); }
+}
+function drawTutorial() {
+  if (!G.tut || G.tut.hidden || G.over) return;
+  var s = TUT[G.tut.step], w = 380, x = BX + GW * TS - w - 8, y = BY + 40, ls = wrap(s.t, w - 28, 13, true), h = 54 + ls.length * 18;
+  ctx.save(); ctx.globalAlpha = 0.95; panel(x, y, w, h); ctx.restore();
+  text('INSTRUCTOR  ' + (G.tut.step + 1) + '/' + TUT.length, x + 14, y + 16, 11, PAL.brass, 'left', true);
+  ls.forEach(function (l, i) { text(l, x + 14, y + 38 + i * 18, 13, PAL.bone, 'left', true); });
+  if (G.tut.step < TUT.length - 1) button('tut:next', x + w - 150, y + 6, 66, 20, 'Skip', { nav: false, size: 11, col: '#2f3438' });
+  button('tut:hide', x + w - 78, y + 6, 66, 20, 'Hide', { nav: false, size: 11, col: '#2a2e31' });
+}
+function startTutorial() {
+  startMatch({ mode: 'vsai', tutorial: true, faction: 'lumenGuard', diff: 'easy', mission: 'capture', map: 'scrapyard' });
+  banner('TRAINING DRILL', 'Follow the instructor in the top right corner.', PAL.brass, 1800);
+}
+function applyTutorial() {
+  if (!G.cfg.tutorial) return;
+  var keep = ['lg_leader', 'lg_heavy', 'lg_marksman', 'rc_gunlug', 'rc_scout'];
+  G.units = G.units.filter(function (u) { return keep.indexOf(u.d.id) >= 0; });
+  G.units.forEach(function (u) { if (u.side === 1) { u.d = JSON.parse(JSON.stringify(u.d)); u.d.hp = Math.max(6, u.d.hp - 3); u.hp = u.maxHp = u.d.hp; } });
+  G.tut = { step: 0, t: clock }; G.tutFlags = {};
+}
+
+/* ---------- v0.5: Real Dice mode ---------- */
+var ROLLTAG = { id: 'x', who: 'att', count: 0 };
+function realFor(u) { return !!(settings.realDice && u && (G.sides[u.side].human && !S.autopilot || settings.realDiceAI)); }
+async function realRoll(kind, p, att, def, tok) {
+  var fn = kind === 'shoot' ? rollRanged : rollMelee;
+  var ra = realFor(att), rdf = realFor(def);
+  if (!ra && !rdf) return fn(p);
+  var entered = {}, auto = {}, autoUsed = {}, how = {};
+  var used;
+  var src = function () {
+    var T = ROLLTAG, real = T.who === 'att' ? ra : rdf, k = used[T.id] || 0; used[T.id] = k + 1;
+    if (real || entered[T.id]) {
+      var arr = entered[T.id]; if (arr && k < arr.length) return (arr[k] - 0.5) / 6;
+      throw { needDice: T };
+    }
+    auto[T.id] = auto[T.id] || []; if (k >= auto[T.id].length) auto[T.id].push(d6());
+    return (auto[T.id][k] - 0.5) / 6;
+  };
+  var res, guard = 0;
+  while (guard++ < 12) {
+    used = {};
+    try { res = fn(p, src); break; }
+    catch (e) {
+      if (!e || !e.needDice) throw e;
+      var T = e.needDice, roller = T.who === 'att' ? att : def;
+      var ans = await askDice(T, roller, p, tok); if (!ans) return fn(p);
+      entered[T.id] = ans.vals; how[T.id] = ans.auto ? 'auto' : 'real';
+    }
+  }
+  Object.keys(entered).forEach(function (id) {
+    var who = (id === 'armor' || id === 'defense') ? def : att;
+    addLog(who.name + ' ' + ({ attack: 'attack dice', reroll1: 're-rolled 1s', rerollMiss: 're-rolled miss', armor: 'armor dice', defense: 'defense dice' }[id] || id) + ': ' + entered[id].join(' ') + (how[id] === 'auto' ? ' (auto-rolled)' : ' (real dice)'), '#e6dcc6');
+  });
+  res.real = true;
+  return res;
+}
+function diceText(T, u, p) {
+  var n = T.count, s = n === 1 ? '1 die' : n + ' dice';
+  if (T.id === 'attack') return u.name + ': roll ' + s + '. Hits on ' + T.need + '+, crits on ' + (T.crit < 6 ? T.crit + '+' : '6') + '.';
+  if (T.id === 'reroll1') return u.name + ': re-roll ' + s + ' (each 1 you rolled). Hits on ' + T.need + '+, crits on ' + (T.crit < 6 ? T.crit + '+' : '6') + '.';
+  if (T.id === 'rerollMiss') return u.name + ': re-roll 1 missed die. Hits on ' + T.need + '+, crits on ' + (T.crit < 6 ? T.crit + '+' : '6') + '.';
+  if (T.id === 'armor') return u.name + ': roll ' + s + ' for armor. Saves on ' + T.need + '+, a 6 is a critical save.';
+  if (T.id === 'defense') return u.name + ': roll ' + s + ' to fight back. Hits on ' + T.need + '+, crits on 6.';
+  if (T.id === 'init') return 'Initiative: roll 1 die for ' + T.labels.join(' and 1 die for ') + '. Highest goes first; ties are re-rolled.';
+  return 'Roll ' + s + '.';
+}
+function askDice(T, u, p, tok) {
+  return new Promise(function (resolve) {
+    G.diceAsk = { T: T, u: u, text: diceText(T, u, p), vals: [], sel: -1, tok: tok, resolve: resolve, t: clock };
+    S.focusId = 'dk:1'; SFX.dice();
+  });
+}
+function diceAskDone(auto) {
+  var A = G.diceAsk; if (!A) return;
+  if (auto) { A.vals = []; for (var i = 0; i < A.T.count; i++) A.vals.push(d6()); }
+  if (A.vals.length < A.T.count) { whyMsg('Enter all ' + A.T.count + ' dice first, or press Auto-roll.'); return; }
+  G.diceAsk = null; S.focusId = null; SFX.click();
+  A.resolve({ vals: A.vals.slice(), auto: !!auto });
+}
+function diceKey(v) {
+  var A = G.diceAsk; if (!A) return;
+  if (A.sel >= 0 && A.sel < A.vals.length) { A.vals[A.sel] = v; A.sel = -1; }
+  else if (A.vals.length < A.T.count) A.vals.push(v);
+  SFX.click();
+  if (A.vals.length === A.T.count) S.focusId = 'dk:ok';
+}
+function diceUndo() { var A = G.diceAsk; if (!A) return; if (A.sel >= 0) A.sel = -1; else A.vals.pop(); SFX.click(); }
+function diceButton(id) {
+  if (!G || !G.diceAsk || id.indexOf('dk:') !== 0 && id.indexOf('ds:') !== 0) return false;
+  var k = id.slice(3);
+  if (id.indexOf('ds:') === 0) { G.diceAsk.sel = +k; return true; }
+  if (k === 'undo') diceUndo(); else if (k === 'clear') { G.diceAsk.vals = []; G.diceAsk.sel = -1; } else if (k === 'auto') diceAskDone(true); else if (k === 'ok') diceAskDone(false); else diceKey(+k);
+  return true;
+}
+function drawDiceAsk() {
+  var A = G.diceAsk; if (!A) return;
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 0, W, H);
+  var w = 640, h = 380, x = (W - w) / 2, y = 170;
+  panel(x, y, w, h);
+  ttext('REAL DICE', x + w / 2, y + 24, 20, PAL.brass, 'center', 3);
+  textWrap(A.text, x + 24, y + 54, w - 48, 15, PAL.bone, 20, true);
+  var n = A.T.count, ds = 46, gap = 10, tw = n * ds + (n - 1) * gap, sx = x + (w - tw) / 2, sy = y + 110;
+  for (var i = 0; i < n; i++) {
+    var v = A.vals[i], bx = sx + i * (ds + gap);
+    var lab = A.T.labels ? A.T.labels[i] : '';
+    button('ds:' + i, bx, sy, ds, ds, v ? '' : '?', { col: A.sel === i ? '#6b5a2a' : v ? '#d8d2c4' : '#2a2e31', nav: false, size: 18 });
+    if (v) drawDie(bx + ds / 2, sy + ds / 2, ds - 8, { v: v, res: v >= 6 ? 'crit' : (A.T.need && v >= A.T.need) ? 'hit' : 'miss' }, false);
+    if (lab) text(lab, bx + ds / 2, sy + ds + 12, 10, PAL.dim, 'center', true, ds + gap);
+  }
+  for (var f = 1; f <= 6; f++) button('dk:' + f, x + 40 + (f - 1) * 96, y + 200, 84, 64, String(f), { col: '#3a3f44', size: 30, tip: 'Enter a ' + f + ' (key ' + f + ')' });
+  button('dk:undo', x + 40, y + 284, 130, 40, 'Undo', { col: '#2f3438', tip: 'Remove the last die (Backspace / X).' });
+  button('dk:clear', x + 180, y + 284, 100, 40, 'Clear', { col: '#2f3438' });
+  button('dk:auto', x + 290, y + 284, 170, 40, 'Auto-roll this one', { col: '#2f3438', size: 13, tip: 'Let the game roll these dice (key A).' });
+  button('dk:ok', x + 470, y + 284, 130, 40, 'Confirm', { col: A.vals.length === n ? '#4a3a20' : '#2a2e31', enabled: A.vals.length === n, why: 'Enter every die first.' });
+  text('Keys: 1-6 enter, Backspace undo, Enter confirm, A auto.  Controller: D-pad pick, A set, X clear, Start confirm.', x + w / 2, y + h - 18, 11, PAL.dim, 'center');
+}
+async function rollInitiative(tok) {
+  var real = [0, 1].filter(function (s) { return settings.realDice && (G.sides[s].human && !S.autopilot || settings.realDiceAI); });
+  if (!real.length) { var a, b; do { a = d6(); b = d6(); } while (a === b); return [a, b]; }
+  while (true) {
+    var T = { id: 'init', who: 'att', count: real.length, labels: real.map(function (s) { return faction(s).short; }) };
+    var ans = await askDice(T, null, null, tok); if (!alive2(tok)) return null;
+    var v = [d6(), d6()]; real.forEach(function (s, i) { v[s] = ans.vals[i]; });
+    addLog('Initiative roll: ' + faction(0).short + ' ' + v[0] + ', ' + faction(1).short + ' ' + v[1] + (ans.auto ? ' (auto-rolled)' : ' (real dice)') + (v[0] === v[1] ? ' - tie, roll again.' : '.'), '#e6dcc6');
+    if (v[0] !== v[1]) return v;
+  }
+}
+
+/* ---------- v0.5: PLAN / mock-run mode for human activations ---------- */
+// While planning, the active operative's position, AP and used-flags are a sandbox (no dice, no RNG, no reactions).
+// G.plan = { snap, steps: [{a, arg, label, ap}] }. Clear restores the snapshot. Execute restores it, then performs each step for real.
+function planOn() { return settings.planMode !== false && G && G.active && G.sides[G.active.side].human && !S.autopilot && !G.planRunning; }
+function planSnap(u) { return { x: u.x, y: u.y, px: u.px, py: u.py, ap: u.ap, used: JSON.parse(JSON.stringify(u.used)), moved: u.moved, order: u.order, st: JSON.parse(JSON.stringify(u.st)), uses: u.uses, side: JSON.parse(JSON.stringify({ cp: G.sides[u.side].cp, f: G.sides[u.side].focusUsed, t: G.sides[u.side].tacticUsed })) }; }
+function planRestore(u, s) { u.x = s.x; u.y = s.y; u.px = s.px; u.py = s.py; u.ap = s.ap; u.used = JSON.parse(JSON.stringify(s.used)); u.moved = s.moved; u.order = s.order; u.st = JSON.parse(JSON.stringify(s.st)); u.uses = s.uses; var sd = G.sides[u.side]; sd.cp = s.side.cp; sd.focusUsed = s.side.f; sd.tacticUsed = s.side.t; }
+function planLabel(u, act, arg) {
+  if (act === 'move' || act === 'dash') return (act === 'move' ? 'Move' : 'Dash') + ' to ' + String.fromCharCode(65 + arg.x) + (arg.y + 1);
+  if (act === 'shoot' || (act === 'ability' && u.d.ability.id === 'suppress')) { var p = rangedParams(u, u.x, u.y, arg, arg.x, arg.y, act === 'ability' ? { suppress: true } : {}), o = odds(p, arg.hp, 1500); return (act === 'shoot' ? 'Shoot ' : 'Suppress ') + arg.name + ': ' + Math.round(o.any * 100) + '% dmg, avg ' + o.avg.toFixed(1) + ', ' + Math.round(o.ko * 100) + '% out'; }
+  if (act === 'fight') { var mp = meleeParams(u, arg, { hypoMoved: u.moved }), mo = odds(mp, arg.hp, 1500, u.hp); return (u.moved ? 'Charge ' : 'Fight ') + arg.name + ': ' + Math.round(mo.any * 100) + '% dmg, ' + Math.round(mo.ko * 100) + '% out'; }
+  if (act === 'ability') return u.d.ability.name + (arg && arg.name && arg !== u ? ' on ' + arg.name : '');
+  return { watch: 'Watch (overwatch)', interact: 'Interact', order: 'Switch to ' + (u.order === 'hide' ? 'FIGHT' : 'HIDE'), focus: 'Focus (1 CP)', tactic: faction(u.side).tactic.name + ' (1 CP)' }[act] || act;
+}
+function planApply(u, act, arg) {
+  var A = u.d.ability, ap0 = u.ap;
+  if (act === 'move' || act === 'dash') {
+    var reach = reachable(u, moveBudget(u, act === 'dash')), k = arg.x + ',' + arg.y; if (!reach[k] || reach[k].noEnd) return null;
+    var path = pathTo(reach, arg.x, arg.y);
+    if (act === 'dash') { u.used.dash = true; if (u.st.freeDash) u.st.freeDash = false; else u.ap--; } else { u.used.move = true; u.ap--; }
+    u.moved = true; u.x = u.px = arg.x; u.y = u.py = arg.y;
+    return { path: path, ap: ap0 - u.ap };
+  }
+  if (act === 'shoot') { u.ap--; u.used.shoot = true; }
+  else if (act === 'fight') { u.ap--; u.used.fight = true; }
+  else if (act === 'watch') { u.ap = 0; u.used.watch = true; }
+  else if (act === 'ability') { u.ap -= A.ap || 0; if (A.uses) u.uses--; if (A.perRound) u.st.abilRound = G.tp; u.used.ability = true; if (A.id === 'suppress') u.used.shoot = true; }
+  else if (act === 'interact') { u.ap--; u.used.interact = true; }
+  else if (act === 'order') { u.order = u.order === 'hide' ? 'fight' : 'hide'; }
+  else if (act === 'focus') { G.sides[u.side].cp--; G.sides[u.side].focusUsed = true; u.st.focus = true; }
+  else if (act === 'tactic') { G.sides[u.side].cp--; G.sides[u.side].tacticUsed = true; if (faction(u.side).tactic.id === 'rally') u.ap++; else { u.st.loud = true; } }
+  return { ap: ap0 - u.ap };
+}
+function planAdd(act, arg) {
+  var u = G.active; if (!u) return;
+  if (!G.plan || G.plan.u !== u) G.plan = { u: u, snap: planSnap(u), steps: [] };
+  var c = canDo(u, act); if (!c.ok) { whyMsg(c.why); return; }
+  var label = planLabel(u, act, arg);
+  var res = planApply(u, act, arg); if (!res) { whyMsg('Cannot plan that step.'); return; }
+  G.plan.steps.push({ a: act, arg: arg, label: label, ap: res.ap, path: res.path, from: res.path ? null : null });
+  G.preview = null; G.amode = 'auto'; SFX.click();
+  if (G.tutFlags) G.tutFlags[act] = true;
+}
+function planReplay() { var P = G.plan, u = P.u; planRestore(u, P.snap); var keep = P.steps; P.steps = []; keep.forEach(function (s) { var r = planApply(u, s.a, s.arg); if (r) { s.ap = r.ap; s.path = r.path; P.steps.push(s); } }); }
+function planUndo() { if (!G.plan || !G.plan.steps.length) return false; G.plan.steps.pop(); planReplay(); if (!G.plan.steps.length) planClear(); SFX.click(); return true; }
+function planClear() { if (!G.plan) return false; planRestore(G.plan.u, G.plan.snap); G.plan = null; G.preview = null; G.amode = 'auto'; SFX.click(); return true; }
+function planActive() { return !!(G && G.plan && G.plan.steps.length && G.active === G.plan.u); }
+async function planExecute() {
+  if (!planActive()) return;
+  var P = G.plan, u = P.u, tok = matchToken; planRestore(u, P.snap); G.plan = null; G.preview = null; G.amode = 'auto';
+  G.planRunning = true;
+  try {
+    for (var i = 0; i < P.steps.length; i++) {
+      var s = P.steps[i], hp0 = u.hp;
+      if (u.down) break;
+      var c = canDo(u, s.a); if (!c.ok) { whyMsg('Plan stopped at step ' + (i + 1) + ': ' + c.why); break; }
+      if ((s.a === 'shoot' || s.a === 'fight' || (s.a === 'ability' && s.arg && s.arg.side !== undefined && s.arg.side !== u.side)) && s.arg.down) { whyMsg('Plan stopped: ' + s.arg.name + ' is already out of action.'); break; }
+      var ok = await perform(u, s.a, s.arg, tok); if (!alive2(tok)) return;
+      if (!ok) { whyMsg('Plan stopped at step ' + (i + 1) + ': that action is no longer possible.'); break; }
+      if ((s.a === 'move' || s.a === 'dash') && (u.x !== s.arg.x || u.y !== s.arg.y || u.hp < hp0)) { if (i < P.steps.length - 1) whyMsg('Plan stopped: ' + u.name + ' was interrupted by Watch fire. You keep the remaining AP.'); break; }
+      await sleep(120);
+    }
+  } finally { G.planRunning = false; }
+  if (!alive2(tok)) return;
+  if (G.phase === 'busy') G.phase = 'act';
+  if (G.active === u && (u.down || (u.ap <= 0 && !(u.st.freeDash && !u.used.dash)))) { await sleep(250); if (alive2(tok) && G.active === u) finishActivation(tok); }
+}
+function planInfo() {
+  // cover at the ghost tile vs each enemy that can see it, and Watch lines crossed by planned paths
+  var P = G.plan, u = P.u, out = [];
+  enemiesOf(u).forEach(function (e) { if (!e.d.ranged) return; var sc = shotCheck(e, e.x, e.y, u, u.x, u.y); if (sc.ok || (sc.cover && canSee(e.x, e.y, u.x, u.y))) out.push(e.name.split(' ').pop() + ': ' + (sc.cover && sc.cover.type ? sc.cover.type + ' cover' : 'no cover')); });
+  var wl = [];
+  P.steps.forEach(function (s) { if (!s.path) return; enemiesOf(u).forEach(function (w) { if (!w.st.watch || wl.indexOf(w.name) >= 0) return; if (s.path.some(function (q) { return shotCheck(w, w.x, w.y, u, q[0], q[1]).ok; })) wl.push(w.name); }); });
+  return { cover: out, watch: wl };
+}
+function drawPlan() {
+  if (!planActive()) return;
+  var P = G.plan, u = P.u, s0 = P.snap;
+  // original position marker + path lines
+  var o = centerPx(s0.x, s0.y); ctx.save(); ctx.globalAlpha = 0.45; circ(o[0], o[1] + 6, 16, null, '#e6dcc6', 2); ctx.restore();
+  ctx.save(); ctx.strokeStyle = 'rgba(230,220,198,0.8)'; ctx.setLineDash([5, 4]); ctx.lineWidth = 2;
+  var last = [s0.x, s0.y];
+  P.steps.forEach(function (s) { if (!s.path) return; ctx.beginPath(); var a = centerPx(last[0], last[1]); ctx.moveTo(a[0], a[1]); s.path.forEach(function (q) { var b = centerPx(q[0], q[1]); ctx.lineTo(b[0], b[1]); }); ctx.stroke(); last = [s.arg.x, s.arg.y]; });
+  ctx.restore();
+  var g = centerPx(u.x, u.y); text('GHOST', g[0], g[1] - 30, 9, '#e6dcc6', 'center', true);
+  var info = planInfo(), lines = P.steps.map(function (s, i) { return (i + 1) + '. ' + s.label + (s.ap ? '  [' + s.ap + ' AP]' : ''); });
+  var spent = P.snap.ap - u.ap; lines.push('AP: ' + spent + ' planned, ' + Math.max(0, u.ap) + ' left');
+  if (info.cover.length) lines.push('At the ghost: ' + info.cover.join(', ')); else lines.push('At the ghost: no enemy can shoot it');
+  if (info.watch.length) lines.push('WARNING: path crosses Watch of ' + info.watch.join(', '));
+  var w = 330, x = BX + 6, y = BY + 40, ls = []; lines.forEach(function (l) { wrap(l, w - 24, 12).forEach(function (q) { ls.push(q); }); });
+  var h = 64 + ls.length * 15;
+  ctx.save(); ctx.globalAlpha = 0.95; panel(x, y, w, h); ctx.restore();
+  text('PLAN (nothing happens until you execute)', x + 12, y + 14, 10, PAL.brass, 'left', true);
+  ls.forEach(function (l, i) { text(l, x + 12, y + 32 + i * 15, 12, /^WARNING/.test(l) ? '#ff8a65' : PAL.bone, 'left', /^\d\./.test(l)); });
+  button('plan:undo', x + 10, y + h - 28, 80, 22, 'Undo', { nav: false, size: 11, col: '#2f3438', tip: 'Backspace / B' });
+  button('plan:clear', x + 96, y + h - 28, 80, 22, 'Clear', { nav: false, size: 11, col: '#2f3438', tip: 'Esc / Y' });
+  button('plan:go', x + 182, y + h - 28, 136, 22, 'EXECUTE', { nav: false, size: 12, col: '#4a3a20', tip: 'Enter / Start' });
+}
+
 /* ---------- player input ---------- */
 function humanCanAct() { return G && !G.over && !S.pause && G.phase === 'act' && G.active && G.sides[G.active.side].human && !S.autopilot; }
 function whyMsg(s) { G.whyMsg = { text: s, t: clock }; SFX.bad(); }
@@ -4353,6 +6297,7 @@ function deselectHuman() {
   if (a.slowedNow) a.st.slowed = 1; G.active = null; G.sel = null; G.phase = 'pick'; G.amode = 'auto'; return true;
 }
 async function humanDo(act, arg) {
+  if (planOn() && act !== 'end') { planAdd(act, arg); return; }
   var u = G.active, tok = matchToken;
   G.preview = null; G.amode = 'auto';
   await perform(u, act, arg, tok);
@@ -4360,6 +6305,7 @@ async function humanDo(act, arg) {
   if (G.active === u && (u.down || (u.ap <= 0 && !(u.st.freeDash && !u.used.dash)))) { await sleep(250); if (alive2(tok) && G.active === u) finishActivation(tok); }
 }
 function chooseAction(id) {
+  if (coopBlocked()) return;
   if (!humanCanAct()) return;
   var u = G.active, c = canDo(u, id);
   if (!c.ok) { whyMsg(c.why); return; }
@@ -4375,7 +6321,7 @@ function chooseAction(id) {
     G.amode = 'ability'; return;
   }
   if (id === 'interact') { var io = interactOptions(u); if (io.length === 1) humanDo('interact', io[0]); else G.amode = 'interact'; return; }
-  if (id === 'end') { G.amode = 'auto'; finishActivation(matchToken); return; }
+  if (id === 'end') { if (planActive()) { whyMsg('Execute or clear your plan first (Enter / Esc).'); return; } G.amode = 'auto'; finishActivation(matchToken); return; }
   humanDo(id, null);
 }
 function openPreview(kind, t) {
@@ -4394,6 +6340,7 @@ function cancel() {
   if (G.over) return;
   if (G.preview) { G.preview = null; SFX.click(); return; }
   if (G.amode !== 'auto') { G.amode = 'auto'; SFX.click(); return; }
+  if (planActive()) { planClear(); return; }
   if (G.phase === 'act' && deselectHuman()) { SFX.click(); return; }
   S.pause = true;
 }
@@ -4401,6 +6348,7 @@ function boardClick(x, y) {
   if (!G || G.over || S.pause) return;
   G.cursor.x = x; G.cursor.y = y; G.hover = { x: x, y: y };
   var t = unitAt(x, y);
+  if (G.phase === 'act' && coopBlocked()) return;
   if (G.phase === 'pick') { if (t && selectableByPlayer(t)) activateHuman(t); else if (t) { G.inspect = t; } return; }
   if (!humanCanAct()) { if (t) G.inspect = t; return; }
   var u = G.active, m = G.amode;
@@ -4436,10 +6384,20 @@ function onButton(b) {
   if (b.unit) { var u = b.unit; if (S.screen !== 'game' || S.pause) return; if (G.phase === 'pick' && selectableByPlayer(u)) activateHuman(u); else if (G.phase === 'act' && selectableByPlayer(u) && u !== G.active) activateHuman(u); else G.inspect = u; return; }
   if (!b.enabled) { if (b.why) whyMsg(b.why); return; }
   SFX.click();
+  if (diceButton(id)) return;
   if (campaignButton(id)) return;
+  if (id === 'plan:undo') { planUndo(); return; }
+  if (id === 'plan:clear') { planClear(); return; }
+  if (id === 'plan:go') { planExecute(); return; }
+  if (id === 'p:plan') { settings.planMode = settings.planMode === false; saveSettings(); return; }
+  if (id === 'why') { G.whyOpen = !G.whyOpen; return; }
+  if (id === 'whyclose') { G.whyOpen = false; return; }
+  if (id === 'tut:next') { if (G.tut) { G.tut.step = Math.min(TUT.length - 1, G.tut.step + 1); } return; }
+  if (id === 'tut:hide') { if (G.tut) G.tut.hidden = true; return; }
   if (id.indexOf('m:') === 0) {
     var m = id.slice(2);
     if (m === 'campaign') { S.screen = 'campaign'; S.focusId = null; return; }
+    if (m === 'tutorial') { S.focusId = null; startTutorial(); return; }
     if (m === 'help') { S.prevScreen = 'title'; S.screen = 'help'; S.helpPage = 0; }
     else if (m === 'controls') { S.prevScreen = 'title'; S.screen = 'controls'; }
     else if (m === 'mute') { settings.mute = !settings.mute; saveSettings(); if (settings.mute) stopMusic(); else if (G && !G.over && S.screen === 'game') startMusic(); }
@@ -4462,6 +6420,8 @@ function onButton(b) {
   if (id === 'btnMenu') { S.pause = true; return; }
   if (id === 'btnMute') { settings.mute = !settings.mute; saveSettings(); if (settings.mute) stopMusic(); else if (G && !G.over && S.screen === 'game') startMusic(); return; }
   if (id === 'p:resume') { S.pause = false; return; }
+  if (id === 'p:realdice') { settings.realDice = !settings.realDice; saveSettings(); return; }
+  if (id === 'p:realai') { settings.realDiceAI = !settings.realDiceAI; saveSettings(); return; }
   if (id === 'p:rules') { S.prevScreen = 'game'; S.screen = 'help'; S.pause = false; return; }
   if (id === 'p:controls') { S.prevScreen = 'game'; S.screen = 'controls'; S.pause = false; return; }
   if (id === 'p:restart') { S.pause = false; startMatch(G.cfg); return; }
@@ -4472,7 +6432,7 @@ function onButton(b) {
 }
 function startFromSettings() {
   var m = S.setupMode;
-  startMatch({ mode: m, faction: settings.faction, diff: settings.diff, mission: settings.mission, map: settings.map });
+  startMatch({ mode: m, split: m === 'coop' && settings.coopPad, faction: settings.faction, diff: settings.diff, mission: settings.mission, map: settings.map });
   if (settings.tips && m !== 'aivai') banner('DEPLOYMENT COMPLETE', MISSIONS[G.variant].goal, PAL.brass, 1500);
 }
 function navButtons() { return BTNS.filter(function (b) { return b.nav && b.w > 0 && b.enabled !== undefined; }); }
@@ -4485,7 +6445,7 @@ function moveFocus(dx, dy) {
   if (best) { S.focusId = best.id; SFX.click(); }
 }
 function pressFocused() { var b = BTNS.filter(function (q) { return q.id === S.focusId; })[0]; if (b) onButton(b); }
-function menuActive() { return S.screen !== 'game' || S.pause || (G && G.over && clock - G.overT > 1200); }
+function menuActive() { return S.screen !== 'game' || S.pause || (G && G.diceAsk) || (G && G.over && clock - G.overT > 1200); }
 function moveCursor(dx, dy) {
   if (!G) return; G.cursor.x = clamp(G.cursor.x + dx, 0, GW - 1); G.cursor.y = clamp(G.cursor.y + dy, 0, GH - 1); G.hover = { x: G.cursor.x, y: G.cursor.y };
   if (G.preview && G.amode === 'auto') G.preview = null;
@@ -4498,7 +6458,9 @@ function nextReady() {
 function onKey(e) {
   if (destroyed) return;
   var k = e.key, code = e.code;
-  S.lastInput = 'key'; audio();
+  S.lastInput = 'key'; audio(); setInputPlayer(1);
+  if (S.screen === 'game' && G && G.diceAsk && !S.pause) { if (/^[1-6]$/.test(k)) diceKey(+k); else if (k === 'Backspace' || k === 'Delete') diceUndo(); else if (k === 'Enter' && !(S.focusId && S.focusId !== 'dk:ok' && S.lastInput === 'pad')) diceAskDone(false); else if (k === 'a' || k === 'A') diceAskDone(true); else if (k.indexOf('Arrow') === 0) moveFocus(k === 'ArrowLeft' ? -1 : k === 'ArrowRight' ? 1 : 0, k === 'ArrowUp' ? -1 : k === 'ArrowDown' ? 1 : 0); else if (k === 'Escape') S.pause = true; if (e.preventDefault) e.preventDefault(); return; }
+  if ((k === 'y' || k === 'Y') && S.screen === 'game' && G && G.preview) { G.whyOpen = !G.whyOpen; return; }
   var handled = true;
   if (S.screen === 'code' && (k.length === 1 && B32.indexOf(k.toUpperCase()) >= 0 || k === 'Backspace' || k === 'Enter')) { campaignButton(k === 'Backspace' ? 'ck:DEL' : k === 'Enter' ? 'ck:OK' : 'ck:' + k.toUpperCase()); if (e.preventDefault) e.preventDefault(); return; }
   if (k === 'F1' || k === '?') { if (S.screen === 'game') { S.prevScreen = 'game'; S.screen = 'help'; } else if (S.screen === 'title') { S.prevScreen = 'title'; S.screen = 'help'; } }
@@ -4516,7 +6478,9 @@ function onKey(e) {
     else if (k === 'ArrowDown' || k === 's' || k === 'S') moveCursor(0, 1);
     else if (k === 'ArrowLeft' || k === 'a' || k === 'A') moveCursor(-1, 0);
     else if (k === 'ArrowRight' || k === 'd' || k === 'D') moveCursor(1, 0);
+    else if (k === 'Enter' && planActive() && !G.preview && G.amode === 'auto') planExecute();
     else if (k === 'Enter' || k === ' ') { if (G.preview) confirmPreview(); else boardClick(G.cursor.x, G.cursor.y); }
+    else if (k === 'Backspace' && planActive() && !G.preview && G.amode === 'auto') planUndo();
     else if (k === 'Escape' || k === 'Backspace') cancel();
     else if (k === 'Tab') nextReady();
     else if (k === 'x' || k === 'X') chooseAction('end');
@@ -4529,7 +6493,7 @@ function onKey(e) {
 }
 function menuBack() {
   if (S.pause) { S.pause = false; return; }
-  if (S.screen === 'setup' || S.screen === 'campaign') S.screen = 'title';
+  if (S.screen === 'setup' || S.screen === 'campaign' || S.screen === 'codex') S.screen = 'title';
   else if (S.screen === 'code') S.screen = 'campaign';
   else if (S.screen === 'perks') return;
   else if (S.screen === 'help' || S.screen === 'controls') { S.screen = S.prevScreen || 'title'; if (S.screen === 'game') S.pause = true; }
@@ -4541,7 +6505,7 @@ function boardTile(p) { var x = Math.floor((p.x - BX) / TS), y = Math.floor((p.y
 function onMove(e) { var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; if (G && S.screen === 'game' && !S.pause) { var t = boardTile(p); G.hover = t; G.hoverInfo = null; if (t) { G.cursor.x = t.x; G.cursor.y = t.y; } } }
 function onDown(e) {
   if (destroyed) return; try { canvas.focus(); } catch (er) {}
-  var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; audio();
+  var p = toCanvas(e); S.mouse = p; S.lastInput = 'mouse'; audio(); setInputPlayer(1);
   if (e.button === 2) { if (menuActive()) menuBack(); else cancel(); e.preventDefault(); return; }
   var b = hitButton(p); if (b) { onButton(b); e.preventDefault(); return; }
   if (S.screen === 'game' && !menuActive()) { var t = boardTile(p); if (t) boardClick(t.x, t.y); }
@@ -4559,7 +6523,7 @@ function pollPad(dt) {
   var ax = gp.axes[0] || 0, ay = gp.axes[1] || 0;
   var dirs = { up: bt(12) || ay < -0.5, down: bt(13) || ay > 0.5, left: bt(14) || ax < -0.5, right: bt(15) || ax > 0.5 };
   var now = {}; for (var n = 0; n < 16; n++) now[n] = bt(n);
-  var any = false; for (var n2 = 0; n2 < 16; n2++) if (now[n2]) any = true; if (any || Math.abs(ax) > 0.5 || Math.abs(ay) > 0.5) { if (S.lastInput !== 'pad') S.focusId = S.focusId || null; S.lastInput = 'pad'; }
+  var any = false; for (var n2 = 0; n2 < 16; n2++) if (now[n2]) any = true; if (any || Math.abs(ax) > 0.5 || Math.abs(ay) > 0.5) { if (S.lastInput !== 'pad') S.focusId = S.focusId || null; S.lastInput = 'pad'; setInputPlayer(2); }
   var press = function (n) { return now[n] && !padPrev[n]; };
   ['up', 'down', 'left', 'right'].forEach(function (d) {
     var r = padRep[d] || { held: false, t: 0 };
@@ -4567,12 +6531,14 @@ function pollPad(dt) {
     padRep[d] = r;
   });
   if (press(0)) { audio(); if (menuActive()) { if (!S.focusId) moveFocus(0, 1); else pressFocused(); } else if (G) { if (G.preview) confirmPreview(); else boardClick(G.cursor.x, G.cursor.y); } }
-  if (press(1)) { if (menuActive()) menuBack(); else cancel(); }
-  if (press(9)) { if (S.screen === 'game' && G && !G.over) S.pause = !S.pause; }
+  if (press(1)) { if (menuActive()) menuBack(); else if (planActive() && !G.preview && G.amode === 'auto') planUndo(); else cancel(); }
+  if (press(9) && G && planActive() && !S.pause && !G.diceAsk && S.screen === 'game') { planExecute(); padPrev = now; return; }
+  if (press(9)) { if (G && G.diceAsk && !S.pause && S.screen === 'game') diceAskDone(false); else if (S.screen === 'game' && G && !G.over) S.pause = !S.pause; }
+  if (press(2) && G && G.diceAsk && !S.pause && S.screen === 'game') diceUndo();
   if (press(8)) { S.prevScreen = S.screen === 'game' ? 'game' : 'title'; if (S.screen !== 'controls') S.screen = 'controls'; else menuBack(); }
   if (!menuActive() && G) {
     if (press(2)) { if (S.padEndArm && clock - S.padEndArm < 2500) { S.padEndArm = 0; chooseAction('end'); } else if (humanCanAct()) { S.padEndArm = clock; G.whyMsg = { text: 'Press X again to end ' + G.active.name + '\'s activation.', t: clock }; } }
-    if (press(3)) chooseAction('order');
+    if (press(3)) { if (G.preview) G.whyOpen = !G.whyOpen; else if (planActive()) planClear(); else chooseAction('order'); }
     if (press(4)) { S.padAct = ((S.padAct || 0) + ACT_ROW.length - 1) % ACT_ROW.length; SFX.click(); }
     if (press(5)) { S.padAct = ((S.padAct || 0) + 1) % ACT_ROW.length; SFX.click(); }
     if (press(7)) chooseAction(ACT_ROW[S.padAct || 0]);
@@ -4597,11 +6563,13 @@ function frame(ts) {
   clock += dt * 1000 * speed;
   if (sleepers.length) { var due = sleepers.filter(function (s) { return s.t <= clock; }); if (due.length) { sleepers = sleepers.filter(function (s) { return s.t > clock; }); due.forEach(function (s) { if (s.tok === matchToken) s.r(); }); } }
   try { pollPad(dt); } catch (e) {}
+  tutTick();
   if (S.autopilot && G && G.phase === 'pick' && !G.over) { G.phase = 'ai'; (async function (tok, side) { await aiTakeActivation(side, tok); if (alive2(tok)) finishActivation(tok); })(matchToken, G.turn); }
   BTNS = []; S.hoverBtn = null;
   if (S.screen === 'title') drawTitle();
   else if (S.screen === 'setup') drawSetup();
   else if (S.screen === 'campaign') drawCampaign();
+  else if (S.screen === 'codex') drawCodex();
   else if (S.screen === 'perks') drawPerks();
   else if (S.screen === 'code') drawCodeEntry();
   else if (S.screen === 'help') drawHelp();
@@ -4616,6 +6584,9 @@ canvas.addEventListener('pointerdown', onDown);
 canvas.addEventListener('contextmenu', onCtx);
 raf = requestAnimationFrame(frame);
 
+if (typeof SkirmishContent2 !== 'undefined') {
+  try { var C2CORE = { MAPS: MAPS, MISSIONS: MISSIONS, CAMPAIGN: CAMPAIGN, CAMPAIGNS: CAMPAIGNS, CODEX: CODEX, SkirmishMissions: typeof window !== 'undefined' ? window.SkirmishMissions : null }; SkirmishContent2.register(C2CORE); } catch (e) { if (typeof console !== 'undefined') console.warn('content2 failed', e); }
+}
 return {
   destroy: function () { destroyed = true; stopMusic(); cancelAnimationFrame(raf); keyTarget.removeEventListener('keydown', onKey); canvas.removeEventListener('pointermove', onMove); canvas.removeEventListener('pointerdown', onDown); canvas.removeEventListener('contextmenu', onCtx); try { if (AC) AC.close(); } catch (e) {} },
   version: VERSION,
@@ -4628,6 +6599,9 @@ return {
   units: function () { return G ? G.units.map(function (u) { return { id: u.id, name: u.name, side: u.side, x: u.x, y: u.y, hp: u.hp, down: u.down, ready: u.ready }; }) : []; },
   screen: function (s) { S.screen = s; },
   _G: function () { return G; },
+  diceAsk: function () { return G && G.diceAsk ? { text: G.diceAsk.text, count: G.diceAsk.T.count, id: G.diceAsk.T.id, vals: G.diceAsk.vals.slice() } : null; },
+  setSetting: function (k, v) { settings[k] = v; saveSettings(); },
+  ev: function (src) { return eval(src); },
   press: function (id) { var b = BTNS.filter(function (q) { return q.id === id; })[0]; if (!b) return false; onButton(b); return true; },
   buttons: function () { return BTNS.map(function (b) { return b.id; }); },
   campaign: function (c) { if (c !== undefined) { camp = c; saveCampaign(); } return camp ? JSON.parse(JSON.stringify(camp)) : null; },
